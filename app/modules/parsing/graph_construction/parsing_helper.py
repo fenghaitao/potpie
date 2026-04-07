@@ -615,6 +615,7 @@ class ParseHelper:
             "markdown": 0,
             "xml": 0,
             "other": 0,
+            "dml": 0,
         }
         total_chars = 0
         total_files_checked = 0
@@ -749,6 +750,8 @@ class ParseHelper:
                                 lang_count["markdown"] += 1
                             elif ext in [".xml", ".xsq"]:
                                 lang_count["xml"] += 1
+                            elif ext == ".dml":
+                                lang_count["dml"] += 1
                             # else:
                             #     lang_count["other"] += 1
                         except Exception as e:

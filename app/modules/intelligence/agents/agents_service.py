@@ -35,6 +35,7 @@ from .chat_agents.system_agents import (
     integration_test_agent,
     low_level_design_agent,
     qna_agent,
+    simics_device_wiki_agent,
     specgen,
     unit_test_agent,
 )
@@ -177,6 +178,20 @@ class AgentsService:
                 name="DeepWiki Open Agent",
                 description="Generate comprehensive wiki documentation using deepwiki-open methodology. Analyzes project structure, plans wiki hierarchy, and generates detailed pages with code references.",
                 agent=deepwiki_open_agent.DeepWikiOpenAgent(
+                    llm_provider, tools_provider, prompt_provider
+                ),
+            ),
+            "simics_device_wiki_agent": AgentWithInfo(
+                id="simics_device_wiki_agent",
+                name="Simics Device Wiki Agent",
+                description=(
+                    "Generate comprehensive wiki documentation for a Simics DML device model "
+                    "by traversing its code knowledge graph.  Produces structured Markdown pages "
+                    "covering device overview and architecture, input/output interfaces (PORT/CONNECT), "
+                    "register banks and fields, event handlers, template-based feature implementations, "
+                    "hardware-software interaction workflows, and method call graphs."
+                ),
+                agent=simics_device_wiki_agent.SimicsDeviceWikiAgent(
                     llm_provider, tools_provider, prompt_provider
                 ),
             ),

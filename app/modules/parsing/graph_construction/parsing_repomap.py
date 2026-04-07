@@ -1,3 +1,4 @@
+import json
 import math
 import os
 import shutil
@@ -24,17 +25,19 @@ from app.modules.utils.logger import setup_logger
 
 logger = setup_logger(__name__)
 
-# Optional SCIP integration for precise Python symbol resolution
+# Optional SCIP integrations for precise Python and DML symbol resolution
 try:
     import sys as _sys
     _SCIP_DIR = str(Path(__file__).resolve().parents[4] / "scip")
     if _SCIP_DIR not in _sys.path:
         _sys.path.insert(0, _SCIP_DIR)
-    from read_scip import (  # noqa: E402
+    from scip_python import (  # noqa: E402
         load_index as scip_load_index,
         build_document_records as scip_build_document_records,
-        symbol_kind as scip_symbol_kind,
-        short_name as scip_short_name,
+    )
+    from scip_dml import (  # noqa: E402
+        gen_scip as dml_gen_scip,
+        build_nodes_and_relationship as dml_build_nodes,
     )
     _SCIP_AVAILABLE = True
 except (
@@ -46,18 +49,18 @@ except (
     IOError,
     Exception,  # catch-all for any other unexpected import-time errors
 ) as _exc:
-    logger.info("SCIP integration unavailable (missing module): %s", _exc)
+    logger.info(f"SCIP integrations unavailable (missing module): {_exc}")
     _SCIP_AVAILABLE = False
     scip_load_index = lambda *args, **kwargs: None
     scip_build_document_records = lambda *args, **kwargs: None
-    scip_symbol_kind = lambda *args, **kwargs: None
-    scip_short_name = lambda *args, **kwargs: None
+    dml_gen_scip = lambda *args, **kwargs: None
+    dml_build_nodes = lambda *args, **kwargs: None
 
 # tree_sitter is throwing a FutureWarning
 warnings.simplefilter("ignore", category=FutureWarning)
-Tag = namedtuple("Tag", "rel_fname fname line end_line name ident kind type base text".split())
+Tag = namedtuple("Tag", "rel_fname fname line end_line name source kind type text".split())
 
-# SCIP symbol-kind → Tag type mapping (used by _scip_tags_from_document)
+# SCIP symbol-kind → Tag type mapping (used by _scip_tags_for_python)
 _SCIP_KIND_TO_TAG_TYPE = {
     "method": "method",
     "class": "class",
@@ -73,6 +76,19 @@ _TAG_TYPE_TO_NODE_TYPE = {
     "interface": "INTERFACE",
 }
 
+_REL_KIND_TO_EDGE_TYPE = {
+    "imports": "IMPORTS",
+    "import": "IMPORTS",    # Python SCIP uses singular "import"
+    "implements": "IMPLEMENTS",
+    "extends": "EXTENDS",   # DML template-extension uses kind="extends"
+    "contains": "CONTAINS",
+    "function_call": "REFERENCES",
+    "references": "REFERENCES",
+}
+
+_SUPPORTED_DML_NODE_TYPES = {"device", "bank", "register", "field", "event", "port",
+                             "connect", "implement", "template", "method","interface",
+                             "group"}
 
 class RepoMap:
     # Parsing logic adapted from aider (https://github.com/paul-gauthier/aider)
@@ -102,9 +118,12 @@ class RepoMap:
 
         self.repo_content_prefix = repo_content_prefix
         self.parse_helper = ParseHelper(next(get_db()))
-        self.scip_docs = {}  # populated by _run_scip_indexing for Python files
-        self._scip_repo_dir = None   # repo_dir that self.scip_docs corresponds to
+        self.python_docs = {}  # populated by _run_scip_indexing for Python files
+        self._scip_repo_dir = None   # repo_dir that self.python_docs corresponds to
         self._scip_repo_mtime = None # newest .py mtime when index was built
+        self.dml_docs = {}  # populated by _run_scip_indexing for DML files
+        self._scip_dml_repo_dir = None   # repo_dir that self.dml_docs corresponds to
+        self._scip_dml_repo_mtime: dict[str, float] = {}  # {"project/device.dml": mtime}
 
     def get_repo_map(
         self, chat_files, other_files, mentioned_fnames=None, mentioned_idents=None
@@ -190,26 +209,34 @@ class RepoMap:
 
         if _SCIP_AVAILABLE:
             # Use SCIP-derived tags for Python files when available
-            if fname.endswith(".py") and self.scip_docs:
-                if rel_fname not in self.scip_docs:
+            if fname.endswith(".py") and self.python_docs:
+                if rel_fname not in self.python_docs:
                     logger.warning(f"SCIP document record missing for {rel_fname}")
                     return []
-                return list(self._scip_tags_from_document(
-                    self.scip_docs[rel_fname], fname, rel_fname
+                return list(self._scip_tags_for_python(
+                    self.python_docs[rel_fname], fname, rel_fname
+                ))
+
+            # Use SCIP-derived tags for DML files when available
+            if fname.endswith(".dml") and self.dml_docs:
+                if rel_fname not in self.dml_docs and Path(rel_fname) not in self.dml_docs:
+                    #logger.warning(f"SCIP DML document record missing for {rel_fname}")
+                    return []
+                return list(self._scip_tags_for_dml(
+                    self.dml_docs.get(rel_fname) or self.dml_docs.get(Path(rel_fname)), fname, rel_fname
                 ))
 
         data = list(self.get_tags_raw(fname, rel_fname))
 
         return data
 
-    def _scip_tags_from_document(self, doc_record, fname, rel_fname):
+    def _scip_tags_for_python(self, doc_record, fname, rel_fname):
         """Yield Tag namedtuples from a SCIP DocumentRecord.
 
         Maps SCIP fully-qualified symbols to the same Tag format that
-        tree-sitter get_tags_raw produces.  ``tag.name`` stays as the
-        short identifier (for display / node naming), while ``tag.ident``
-        carries the full SCIP symbol so that def-ref matching in
-        create_graph is compiler-accurate with zero false positives.
+        tree-sitter get_tags_raw produces.  ``tag.name`` carries the target
+        symbol for both defs (the defined symbol) and refs (the referenced /
+        callee symbol), so def→ref matching in create_graph is compiler-accurate.
 
         ``tag.line`` and ``tag.end_line`` come from the SCIP occurrence's
         ``range`` (start) and ``enclosing_range`` (end).  Node text is
@@ -219,37 +246,83 @@ class RepoMap:
         code = self.io.read_text(fname) or ""
         file_lines = code.splitlines()
 
-        for occ in doc_record.occurrences:
-            kind = scip_symbol_kind(occ.symbol)
-            if kind == "parameter":
-                continue
-            tag_type = _SCIP_KIND_TO_TAG_TYPE.get(kind, "unknown")
-
+        for defn in doc_record.definitions:
             node_text = ""
-            end_line = occ.end_line if occ.end_line >= 0 else occ.line
-            if occ.is_def:
-                if end_line >= occ.line and occ.line >= 0:
-                    # enclosing_range gave us a multi-line extent — slice directly
-                    node_text = "\n".join(file_lines[occ.line : end_line + 1])
-                else:
-                    logger.error(
-                        "SCIP definition missing multi-line enclosing_range: "
-                        "symbol=%s line=%d end_line=%d file=%s",
-                        occ.symbol, occ.line, end_line, rel_fname,
-                    )
+            end_line = defn.end_line if defn.end_line >= defn.line else defn.line
+            node_text = "\n".join(file_lines[defn.line : end_line + 1])
             yield Tag(
                 rel_fname=rel_fname,
                 fname=fname,
-                name=scip_short_name(occ.symbol),
-                ident=occ.symbol,
-                kind="def" if occ.is_def else "ref",
-                line=occ.line,
+                name=defn.symbol,
+                source=None,
+                kind="def",
+                line=defn.line,
                 end_line=end_line,
-                base=occ.symbol_base,
-                type=tag_type,
+                type=defn.kind,
                 text=node_text,
             )
+        for refn in doc_record.references:
+            yield Tag(
+                rel_fname=rel_fname,
+                fname=fname,
+                name=refn.target,
+                source=refn.source,
+                kind="ref",
+                line=refn.line,
+                end_line=refn.end_line if refn.end_line >= 0 else refn.line,
+                type=refn.kind,
+                text="",
+            )
 
+    def _scip_tags_for_dml(self, doc_record, fname, rel_fname):
+        """Yield Tag namedtuples from a DML SCIP DocumentRecord.
+        Maps DML SCIP symbols (produced by ``scip_dml.build_nodes_and_relationship``)
+        to the same Tag format used by the rest of the graph-construction pipeline.
+        - Each *definition* in ``doc_record.definitions`` becomes a ``kind="def"``
+          Tag whose ``type`` is ``definition.kind`` (e.g. ``"method"``,
+          ``"template"``, ``"implement"``).
+        - Each *relationship* in ``doc_record.relationships`` becomes a
+          ``kind="ref"`` Tag (sourced from the callee symbol) whose ``type`` is
+          ``relationship.kind`` (e.g. ``"implement"``, ``"function_call"``).
+        """
+        defs_count = 0
+        refs_count = 0
+
+        for defn in doc_record.definitions:
+            if defn.locations:
+                _, start_line, end_line = defn.locations[0]
+            else:
+                start_line = 0
+                end_line = 0
+            yield Tag(
+                rel_fname=rel_fname,
+                fname=fname,
+                name=defn.symbol,
+                source=None,
+                kind="def",
+                line=start_line,
+                end_line=end_line if end_line >= 0 else start_line,
+                type=defn.kind,
+                text=defn.code[0] if defn.code else "",
+            )
+            defs_count += 1
+
+        for ref in doc_record.references:
+            yield Tag(
+                rel_fname=rel_fname,
+                fname=fname,
+                name=ref.callee,
+                source=ref.caller,
+                kind="ref",
+                line=ref.line,
+                end_line=ref.end_line if ref.end_line >= 0 else ref.line,
+                type=ref.kind,
+                text="",
+            )
+            refs_count += 1
+        logger.info(
+            f"Extracted {defs_count} definitions and {refs_count} relationships from SCIP DML record for {doc_record.relative_path}"
+        )
 
     def get_tags_raw(self, fname, rel_fname):
         lang = filename_to_lang(fname)
@@ -336,12 +409,11 @@ class RepoMap:
                 rel_fname=rel_fname,
                 fname=fname,
                 name=node_text,
-                ident=node_text,
+                source=None,
                 kind=kind,
                 line=node.start_point[0],
                 end_line=tag_end_line,
                 type=type,
-                base=[],
                 text=text,
             )
 
@@ -365,11 +437,10 @@ class RepoMap:
                 rel_fname=rel_fname,
                 fname=fname,
                 name=token,
-                ident=token,
+                source=None,
                 kind="ref",
                 line=-1,
                 end_line=-1,
-                base=[],
                 type="unknown",
                 text="",
             )
@@ -447,12 +518,11 @@ class RepoMap:
                 rel_fname=fname,
                 fname=fname,
                 name=node_text,
-                ident=node_text,
+                source=None,
                 kind=kind,
                 line=node.start_point[0],
                 end_line=tag_end_line,
                 type=type,
-                base=[],
                 text=text,
             )
 
@@ -480,12 +550,11 @@ class RepoMap:
                 rel_fname=fname,
                 fname=fname,
                 name=token,
-                ident=token,
+                source=None,
                 kind="ref",
                 line=-1,
                 end_line=-1,
                 type="unknown",
-                base=[],
                 text="",
             )
 
@@ -540,12 +609,12 @@ class RepoMap:
 
             for tag in tags:
                 if tag.kind == "def":
-                    defines[tag.ident].add(rel_fname)
-                    key = (rel_fname, tag.ident)
+                    defines[tag.name].add(rel_fname)
+                    key = (rel_fname, tag.name)
                     definitions[key].add(tag)
 
                 if tag.kind == "ref":
-                    references[tag.ident].append(rel_fname)
+                    references[tag.name].append(rel_fname)
 
         ##
         # dump(defines)
@@ -734,6 +803,7 @@ class RepoMap:
         self.tree_cache[key] = res
         return res
 
+    @staticmethod
     def create_relationship(
         G, source, target, relationship_type, seen_relationships, extra_data=None
     ):
@@ -759,6 +829,10 @@ class RepoMap:
         valid_direction = False
 
         if relationship_type == "REFERENCES":
+            # Suppress REFERENCES when an EXTENDS edge already exists for the same pair
+            if (source, target, "EXTENDS") in seen_relationships:
+                return False
+
             # Implementation -> Interface
             if (
                 source_data.get("type") == "FUNCTION"
@@ -775,10 +849,11 @@ class RepoMap:
             elif target_data.get("type") == "CLASS":
                 valid_direction = True
 
-        if relationship_type == "EXTENDS":
-            valid_direction = True
+            # Connect -> Interface
+            elif target_data.get("type") == "INTERFACE":
+                valid_direction = True
 
-        if relationship_type == "IMPORTS":
+        if relationship_type in ("EXTENDS", "IMPORTS", "CONTAINS", "IMPLEMENTS"):
             valid_direction = True
 
         if valid_direction:
@@ -803,148 +878,252 @@ class RepoMap:
                         pass
         return newest
 
-    def _run_scip_indexing(self, repo_dir):
-        """Run scip-python on repo_dir and populate self.scip_docs.
+    def _run_scip_indexing(self, repo_dir, file_ext=".py"):
+        """Run SCIP indexing on repo_dir for the given file extension.
 
-        Results are cached: if repo_dir and the newest .py mtime are
-        unchanged since the last call the subprocess is skipped.
+        When ``file_ext`` is ``".py"`` (default), runs ``scip-python`` and
+        populates ``self.python_docs``.
 
-        If scip-python is not installed or indexing fails, self.scip_docs
-        remains empty and get_tags falls back to tree-sitter.
+        When ``file_ext`` is ``".dml"``, runs ``scip_dml.gen_scip`` +
+        ``scip_dml.build_nodes_and_relationship`` via :mod:`scip_dml` and
+        populates ``self.dml_docs``.
+
+        Results are cached per (repo_dir, newest-file-mtime) pair so
+        repeated calls with the same unchanged repo are cheap.
         """
         if not _SCIP_AVAILABLE:
-            logger.info("SCIP bindings not available, skipping Python SCIP indexing")
+            logger.info("SCIP bindings not available, skipping Python/DML SCIP indexing")
             return
-        logger.info("Running SCIP indexing for Python files in repo_dir: %s", repo_dir)
-        # ── cache check ──────────────────────────────────────────────
-        current_mtime = self._newest_py_mtime(repo_dir)
-        if (
-            self._scip_repo_dir == repo_dir
-            and self._scip_repo_mtime == current_mtime
-            and self.scip_docs
-        ):
-            logger.debug("SCIP index cache hit — reusing previous results")
-            return
+        if file_ext == ".py":
+            # ── Python SCIP via scip-python ─────────────────────────────────
+            logger.info(f"Running SCIP indexing for Python files in repo_dir: {repo_dir}")
+            # ── cache check ──────────────────────────────────────────────────
+            current_mtime = self._newest_py_mtime(repo_dir)
+            if (
+                self._scip_repo_dir == repo_dir
+                and self._scip_repo_mtime == current_mtime
+                and self.python_docs
+            ):
+                logger.debug("SCIP index cache hit — reusing previous results")
+                return
 
-        scip_output = None
-        try:
-            with tempfile.NamedTemporaryFile(suffix=".scip", delete=False) as tmp:
-                scip_output = tmp.name
+            scip_output = None
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".scip", delete=False) as tmp:
+                    scip_output = tmp.name
 
-            project_name = os.path.basename(repo_dir) or "project"
-            logger.info(f"Running scip-python index on {repo_dir}, output to {scip_output}")
+                project_name = os.path.basename(repo_dir) or "project"
+                logger.info(f"Running scip-python index on {repo_dir}, output to {scip_output}")
 
-            # scip-python is a Node.js CLI (#!/usr/bin/env node).
-            # VSCode debugpy patches subprocess.Popen and intercepts any command
-            # whose executable path contains the substring "python", injecting
-            # pydevd.py as an argument before the real args.
-            # Invoking via `node <abs-path>` avoids the match because the
-            # executable seen by debugpy is "node", not "*python*".
-            scip_python_bin = shutil.which("scip-python") or "scip-python"
-            node_bin = shutil.which("node") or "node"
-            logger.debug(
-                f"Resolved scip-python: {scip_python_bin}, node: {node_bin}"
-            )
-
-            result = subprocess.run(
-                [
-                    node_bin, scip_python_bin, "index",
-                    "--cwd", repo_dir,
-                    "--project-name", project_name,
-                    "--output", scip_output,
-                ],
-                cwd=repo_dir,
-                capture_output=True,
-                text=True,
-                # Keep timeout conservative; consider making configurable
-                # for very large repos via an env var or constructor param.
-                timeout=120,
-            )
-
-            if result.returncode == 0 and os.path.exists(scip_output):
-                index = scip_load_index(scip_output)
-                self.scip_docs = scip_build_document_records(index)
-                self._scip_repo_dir = repo_dir
-                self._scip_repo_mtime = current_mtime
-                logger.info(
-                    f"SCIP indexing completed: {len(self.scip_docs)} Python files indexed"
+                # scip-python is a Node.js CLI (#!/usr/bin/env node).
+                # VSCode debugpy patches subprocess.Popen and intercepts any command
+                # whose executable path contains the substring "python", injecting
+                # pydevd.py as an argument before the real args.
+                # Invoking via `node <abs-path>` avoids the match because the
+                # executable seen by debugpy is "node", not "*python*".
+                scip_python_bin = shutil.which("scip-python") or "scip-python"
+                node_bin = shutil.which("node") or "node"
+                logger.debug(
+                    f"Resolved scip-python: {scip_python_bin}, node: {node_bin}"
                 )
-                # scip-python may emit harmless warnings on stderr even on
-                # success (e.g. unresolved third-party imports); log at
-                # DEBUG to avoid noisy output.
-                if result.stderr:
-                    logger.debug(f"scip-python stderr: {result.stderr[:500]}")
-            else:
+
+                result = subprocess.run(
+                    [
+                        node_bin, scip_python_bin, "index",
+                        "--cwd", repo_dir,
+                        "--project-name", project_name,
+                        "--output", scip_output,
+                    ],
+                    cwd=repo_dir,
+                    capture_output=True,
+                    text=True,
+                    # Keep timeout conservative; consider making configurable
+                    # for very large repos via an env var or constructor param.
+                    timeout=120,
+                )
+
+                if result.returncode == 0 and os.path.exists(scip_output):
+                    index = scip_load_index(scip_output)
+                    self.python_docs = scip_build_document_records(index)
+                    self._scip_repo_dir = repo_dir
+                    self._scip_repo_mtime = current_mtime
+                    logger.info(
+                        f"SCIP indexing completed: {len(self.python_docs)} Python files indexed"
+                    )
+                    # scip-python may emit harmless warnings on stderr even on
+                    # success (e.g. unresolved third-party imports); log at
+                    # DEBUG to avoid noisy output.
+                    if result.stderr:
+                        logger.debug(f"scip-python stderr: {result.stderr[:500]}")
+                else:
+                    logger.warning(
+                        f"scip-python failed (rc={result.returncode}): "
+                        f"{result.stderr[:500]}"
+                    )
+                    self.python_docs = {}
+
+            except FileNotFoundError:
                 logger.warning(
-                    f"scip-python failed (rc={result.returncode}): "
-                    f"{result.stderr[:500]}"
+                    "scip-python not found on PATH, "
+                    "falling back to tree-sitter for Python files"
                 )
-                self.scip_docs = {}
+                self.python_docs = {}
+            except subprocess.TimeoutExpired:
+                logger.warning(
+                    "scip-python timed out after 120s — repo may be too large. "
+                    "Falling back to tree-sitter for Python files"
+                )
+                self.python_docs = {}
+            except Exception as e:
+                logger.warning(f"SCIP indexing failed: {e}, falling back to tree-sitter")
+                self.python_docs = {}
+            finally:
+                # Clean up temp file in all cases
+                if scip_output and os.path.exists(scip_output):
+                    try:
+                        os.unlink(scip_output)
+                    except OSError:
+                        pass
 
-        except FileNotFoundError:
-            logger.warning(
-                "scip-python not found on PATH, "
-                "falling back to tree-sitter for Python files"
-            )
-            self.scip_docs = {}
-        except subprocess.TimeoutExpired:
-            logger.warning(
-                "scip-python timed out after 120s — repo may be too large. "
-                "Falling back to tree-sitter for Python files"
-            )
-            self.scip_docs = {}
-        except Exception as e:
-            logger.warning(f"SCIP indexing failed: {e}, falling back to tree-sitter")
-            self.scip_docs = {}
-        finally:
-            # Clean up temp file in all cases
-            if scip_output and os.path.exists(scip_output):
+        elif file_ext == ".dml":
+            # ── DML SCIP via scip/scip_dml.py ───────────────────────────────
+            logger.info(f"Running SCIP indexing for DML files in repo_dir: {repo_dir}")
+            self.dml_docs = {}
+
+            # ── Step 1: read dlsconfig.json ──────────────────────────────────
+            dlsconfig_path = os.path.join(repo_dir, "dlsconfig.json")
+            if not os.path.exists(dlsconfig_path):
+                raise FileNotFoundError(
+                    f"dlsconfig.json not found at {dlsconfig_path}. "
+                    "DML SCIP indexing requires a dlsconfig.json file at the repo root "
+                    "that lists the devices to index (see docs/scip_dml_design.md). "
+                    "Graph creation cannot proceed — either add dlsconfig.json or remove "
+                    "'*.dml' from the 'language' list in .potpieallowed.json."
+                )
+            with open(dlsconfig_path, "r", encoding="utf-8") as _f:
+                dlsconfig = json.load(_f)
+
+            # ── Step 2: parse devices list ───────────────────────────────────
+            # Each entry: {"project": "...", "device": "..."}
+            devices = dlsconfig.get("devices", [])
+            if not devices:
+                logger.warning("dlsconfig.json has no devices; skipping DML SCIP indexing")
+                return
+
+            if not isinstance(self._scip_dml_repo_mtime, dict):
+                self._scip_dml_repo_mtime = {}
+
+            # ── Steps 3-4: process each device ──────────────────────────────
+            for dev_entry in devices:
+                project     = dev_entry.get("project", "")
+                device_rel  = dev_entry.get("device", "")
+
+                # Cache key: "<project>/<device filename>"
+                dparts = Path(device_rel).parts
+                if not dparts:
+                    logger.warning("Empty device path in dlsconfig.json; skipping DML device entry")
+                    continue
+                filename = dparts[-1]
+                if filename == "device.dml" and len(dparts) >= 2:
+                    device_key = dparts[-2]
+                else:
+                    device_key = filename.split(".dml")[0]
+
+                scip_output = None
                 try:
-                    os.unlink(scip_output)
-                except OSError:
-                    pass
+                    with tempfile.NamedTemporaryFile(suffix=".scip", delete=False) as tmp:
+                        scip_output = tmp.name
+
+                    logger.info(
+                        f"Running scip_dml.gen_scip on device={device_rel}, "
+                        f"platform={project}, output={scip_output}"
+                    )
+                    dml_gen_scip(device_rel, project, repo_dir, scip_output)
+                    records = dml_build_nodes(scip_output, repo_dir, False)
+                    counts = [0, 0, 0]  # docs, defs, relationships
+                    for rec in records:
+                        self.dml_docs[rec.relative_path] = rec
+                        counts[0] += 1
+                        counts[1] += len(rec.definitions)
+                        counts[2] += len(rec.references)
+                    logger.info(
+                        f"SCIP DML indexing completed for {device_key}: "
+                        f"{len(records)} DML files indexed, "
+                        f"{counts[1]} definitions, {counts[2]} references"
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"SCIP DML indexing failed for {device_key}: {e}, "
+                        "falling back to tree-sitter"
+                    )
+                finally:
+                    if scip_output and os.path.exists(scip_output):
+                        try:
+                            os.unlink(scip_output)
+                        except OSError:
+                            pass
+
+            self._scip_dml_repo_dir = repo_dir
 
     def create_graph(self, repo_dir):
         G = nx.MultiDiGraph()
         defines = defaultdict(set)
         references = defaultdict(set)
-        extends = {}
         seen_relationships = set()
+        # DML file-to-file IMPORTS: collected during tag processing and emitted
+        # after the full os.walk loop so the callee file node is guaranteed to exist.
+        pending_imports: dict[str, list[tuple[str, int, int]]] = defaultdict(list)
 
         # Load combined ignore patterns (.gitignore + .potpieignore)
         from app.modules.code_provider.ignore_spec import load_ignore_spec
         _ignore_spec = load_ignore_spec(repo_dir)
 
-        # Load .potpieallowedlang allowed-suffix whitelist
+        # Load .potpieallowed.json — JSON config with "language" and "includes" sections
         _allowed_suffixes = None
-        _potpieallowedlang_path = os.path.join(repo_dir, ".potpieallowedlang")
+        _include_dirs = None
+        _potpieallowedlang_path = os.path.join(repo_dir, ".potpieallowed.json")
         if os.path.exists(_potpieallowedlang_path):
             try:
                 with open(_potpieallowedlang_path, "r", encoding="utf-8") as _f:
-                    # Each line is a glob like "*.py", "*.dml"; strip to just the suffix
+                    _config = json.load(_f)
+                # Parse "language" → _allowed_suffixes (globs like "*.dml" → ".dml")
+                _lang_globs = _config.get("language", [])
+                if _lang_globs:
                     _allowed_suffixes = set()
-                    for _line in _f.read().splitlines():
-                        _line = _line.strip()
-                        if _line and not _line.startswith("#"):
-                            # Accept both "*.py" and ".py" forms
-                            suffix = _line.lstrip("*")
-                            if suffix:
-                                _allowed_suffixes.add(suffix)
-                    if _allowed_suffixes:
-                        logger.info(
-                            "Loaded .potpieallowedlang whitelist: %s",
-                            _allowed_suffixes,
-                        )
-                    else:
+                    for _glob in _lang_globs:
+                        _suffix = _glob.strip().lstrip("*")
+                        if _suffix:
+                            _allowed_suffixes.add(_suffix)
+                    if not _allowed_suffixes:
                         _allowed_suffixes = None
+                # Parse "includes" → _include_dirs (relative paths; normalized to trailing slash)
+                _includes_list = _config.get("includes", None)
+                if _includes_list:
+                    _include_dirs = set()
+                    for _inc in _includes_list:
+                        _inc = _inc.strip().rstrip("/") + "/"
+                        if _inc != "/":
+                            _include_dirs.add(_inc)
+                    if not _include_dirs:
+                        _include_dirs = None
+                if _allowed_suffixes:
+                    logger.info(
+                        f"Loaded .potpieallowed.json language whitelist: {_allowed_suffixes}"
+                    )
+                if _include_dirs:
+                    logger.info(
+                        f"Loaded .potpieallowed.json include_dirs ({len(_include_dirs)} entries)"
+                    )
             except Exception:
                 pass
 
         # Attempt SCIP indexing before the main walk; _run_scip_indexing
-        # no-ops quickly if scip-python is unavailable or the repo has no
-        # Python files (the index will simply contain zero documents).
+        # no-ops quickly if the indexer is unavailable or the repo has no
+        # matching files (the index will simply contain zero documents).
         if _allowed_suffixes and ".py" in _allowed_suffixes:
-            self._run_scip_indexing(repo_dir)
+            self._run_scip_indexing(repo_dir, ".py")
+        if _allowed_suffixes and ".dml" in _allowed_suffixes:
+            self._run_scip_indexing(repo_dir, ".dml")
 
         for root, dirs, files in os.walk(repo_dir):
             # Get relative path from repo_dir to avoid skipping paths that contain .repos_local etc.
@@ -982,14 +1161,49 @@ class RepoMap:
             ):
                 continue
 
-            # Prune dirs in-place to skip ignored directories
+            # Filter by include_dirs whitelist (relative to repo_dir)
+            if _include_dirs is not None and rel_path != Path("."):
+                rel_path_str = str(rel_path)   # e.g. "srv-pm/code/cbb-punit-wb/punit-wb"
+                rel_path_slash = rel_path_str + "/"
+                # True if this dir is at or inside one of the include dirs
+                is_inside_include = any(
+                    rel_path_slash.startswith(inc) for inc in _include_dirs
+                )
+                # True if some include dir is deeper inside this dir (must descend)
+                has_include_below = any(
+                    inc.startswith(rel_path_slash) for inc in _include_dirs
+                )
+                if not is_inside_include and not has_include_below:
+                    dirs[:] = []  # prune subdirs — nothing useful below
+                    continue      # skip files in this dir
+                if not is_inside_include:
+                    continue      # descend further but no files to process here
+
+            # Prune dirs in-place to skip ignored directories.
+            # IMPORTANT: when an _include_dirs whitelist is active, a directory
+            # that is on the path to a whitelisted entry (or is inside one) must
+            # never be pruned by the ignore-spec — even if .gitignore matches it
+            # (e.g. "*/linux64" or "*/bt").  We only apply the ignore filter to
+            # dirs that have no overlap with the include whitelist.
             if _ignore_spec:
-                dirs[:] = [
-                    d for d in dirs
-                    if not _ignore_spec.match_file(
-                        os.path.relpath(os.path.join(root, d), repo_dir) + "/"
-                    )
-                ]
+                def _dir_needed_by_includes(d_rel_slash: str) -> bool:
+                    """Return True if this subdir must be kept to reach an include."""
+                    if _include_dirs is None:
+                        return False
+                    for inc in _include_dirs:
+                        # d is inside an include dir, or an include dir descends into d
+                        if inc.startswith(d_rel_slash) or d_rel_slash.startswith(inc):
+                            return True
+                    return False
+
+                def _keep_dir(d: str) -> bool:
+                    d_rel = os.path.relpath(os.path.join(root, d), repo_dir)
+                    d_rel_slash = d_rel + "/"
+                    if _dir_needed_by_includes(d_rel_slash):
+                        return True   # whitelist overrides ignore
+                    return not _ignore_spec.match_file(d_rel_slash)
+
+                dirs[:] = [d for d in dirs if _keep_dir(d)]
 
             for file in files:
                 # Skip files whose suffix is not in the allowed-language whitelist
@@ -1001,21 +1215,38 @@ class RepoMap:
                 file_path = os.path.join(root, file)
                 file_rel_path = os.path.relpath(file_path, repo_dir)
 
-                # Skip files matching ignore patterns
+                # Skip files matching ignore patterns.
+                # Exception: pathspec's gitwildmatch treats a directory pattern
+                # (e.g. "*/linux64") as matching ALL files inside that directory,
+                # so _ignore_spec.match_file(...) returns True even for files
+                # that are explicitly whitelisted in _include_dirs.  If a file
+                # sits under a whitelisted include dir, the ignore check is bypassed.
                 if _ignore_spec and _ignore_spec.match_file(file_rel_path):
-                    continue
+                    file_rel_fwd = file_rel_path.replace(os.sep, "/")
+                    if _include_dirs is None or not any(
+                        file_rel_fwd.startswith(inc) for inc in _include_dirs
+                    ):
+                        continue
 
                 if not self.parse_helper.is_text_file(file_path):
                     continue
 
+                file_ext = os.path.splitext(file)[1]
+                if file_ext == ".py":
+                    using_scip = _SCIP_AVAILABLE and bool(self.python_docs)
+                elif file_ext == ".dml":
+                    using_scip = _SCIP_AVAILABLE and bool(self.dml_docs)
+                else:
+                    using_scip = False
                 tags = self.get_tags(file_path, file_rel_path)
                 if tags:
-                    logger.info(f"\nProcessing file: {file_rel_path}")
+                    logger.info(f"\nProcessing file: {file_rel_path}, {len(tags)} tags found")
 
                     # Add file node
                     file_node_name = file_rel_path
                     file_text = self.io.read_text(file_path) or ""
                     if not G.has_node(file_node_name):
+                        logger.info(f"Adding node (type=FILE): {file_node_name}")
                         G.add_node(
                             file_node_name,
                             file=file_rel_path,
@@ -1057,12 +1288,22 @@ class RepoMap:
                                 node_type = "FUNCTION"
                                 current_method = tag.name
                                 current_method_end_line = tag.end_line
+                            elif tag.type == "template":
+                                node_type = "TEMPLATE"
+                                current_class = tag.name
+                                current_class_end_line = tag.end_line
+                            elif tag.type in _SUPPORTED_DML_NODE_TYPES:
+                                node_type = tag.type.upper()
+                                current_class = None
+                                current_method = None
                             else:
                                 continue
 
                             # Create fully qualified node name
                             # TODO: we don't handle nested classes or functions yet
-                            if node_type in ["CLASS", "INTERFACE"]:
+                            if using_scip:
+                                node_name = tag.name
+                            elif node_type in ["CLASS", "INTERFACE"]:
                                  node_name = f"{file_rel_path}:{tag.name}"
                                  class_node_name = node_name
                             elif current_class:
@@ -1071,14 +1312,12 @@ class RepoMap:
                                 node_name = f"{file_rel_path}:{tag.name}"
 
                             # Source text is pre-computed by get_tags_raw /
-                            # _scip_tags_from_document and stored in tag.text
+                            # _scip_tags_for_python / _scip_tags_for_dml and stored in tag.text
                             node_text = tag.text
-
-                            if node_type == "CLASS" and tag.base:
-                                extends[node_name] = tag.base[:]
 
                             # Add node
                             if not G.has_node(node_name):
+                                logger.info(f"Adding node (type={node_type}: {node_name})")
                                 G.add_node(
                                     node_name,
                                     file=file_rel_path,
@@ -1091,36 +1330,43 @@ class RepoMap:
                                 )
 
                                 # Add CONTAINS relationship from file
-                                rel_key = (file_node_name, node_name, "CONTAINS")
-                                if rel_key not in seen_relationships:
-                                    G.add_edge(
-                                        file_node_name,
-                                        node_name,
-                                        type="CONTAINS",
-                                        ident=tag.name,
-                                    )
-                                    seen_relationships.add(rel_key)
-
-                                if current_class and node_type == "FUNCTION":
-                                    # Add CONTAINS relationship from class to method
-                                    rel_key = (class_node_name, node_name, "CONTAINS")
+                                if not (file_ext==".dml" and using_scip and node_type=="INTERFACE"):
+                                    rel_key = (file_node_name, node_name, "CONTAINS")
                                     if rel_key not in seen_relationships:
                                         G.add_edge(
-                                            class_node_name,
+                                            file_node_name,
                                             node_name,
                                             type="CONTAINS",
                                             ident=tag.name,
                                         )
                                         seen_relationships.add(rel_key)
 
-                            # Record definition — use tag.ident (full SCIP
-                            # symbol for Python, short name for tree-sitter)
+                            # Record definition — use tag.name as the lookup key
+                            # (SCIP symbol for Python/DML, short name for tree-sitter)
                             # so def→ref matching is compiler-accurate.
-                            defines[tag.ident].add((node_name, file_node_name))
+                            defines[tag.name].add((node_name, file_node_name))
 
                         elif tag.kind == "ref":
+                            # DML file-to-file IMPORTS: caller/callee are file paths, not
+                            # SCIP symbols, so they will never appear in `defines`.  Handle
+                            # them directly here instead of going through the reference loop.
+                            if using_scip and tag.type in ("imports", "import"):
+                                # Defer: callee file node may not exist yet in the graph.
+                                # Collect and emit after the full os.walk loop.
+                                # tag.name is the callee (imported file); key by source file.
+                                pending_imports[tag.source].append(
+                                    (tag.name, tag.line, tag.end_line)
+                                )
+                                # Do NOT add to references dict — nothing in defines matches a file path
+                                continue
+
                             # Handle references
-                            if current_class and current_method:
+                            if using_scip:
+                                # For SCIP tags, tag.name is the target/callee symbol.
+                                # Derive source from the enclosing SCIP definition symbol
+                                # tracked in current_method / current_class.
+                                source = tag.source
+                            elif current_class and current_method:
                                 source = f"{file_rel_path}:{current_class}.{current_method}"
                             elif current_method:
                                 source = f"{file_rel_path}:{current_method}"
@@ -1129,9 +1375,10 @@ class RepoMap:
                             else:
                                 source = file_rel_path
 
-                            references[tag.ident].add(
+                            references[tag.name].add(
                                 (
                                     source,
+                                    tag.type,
                                     tag.line,
                                     tag.end_line,
                                     file_rel_path,
@@ -1140,43 +1387,47 @@ class RepoMap:
                                 )
                             )
 
-        _extends = set()
+        # ── Emit deferred DML file-to-file IMPORTS edges ────────────────────
+        # All file nodes are now in the graph, so both src and tgt are resolvable.
+        rel_type_counts: dict[str, int] = defaultdict(int)
 
-        for node_name, base_indents in extends.items():
-            for indent in base_indents:
-                target_nodes = defines.get(indent, set())
-                for target, _ in target_nodes:
-                    if node_name == target:
-                        continue
-
-                    if G.has_node(node_name) and G.has_node(target):
-                        RepoMap.create_relationship(
-                            G,
-                            node_name,
-                            target,
-                            "EXTENDS",
-                            seen_relationships,
-                            {
-                                "indent": indent,
-                            }
-                        )
-                        _extends.add((node_name, target))
-
+        for src_f, targets in pending_imports.items():
+            for tgt_f, ref_line, end_ref_line in targets:
+                if G.has_node(src_f) and G.has_node(tgt_f):
+                    created = RepoMap.create_relationship(
+                        G,
+                        src_f,
+                        tgt_f,
+                        "IMPORTS",
+                        seen_relationships,
+                        { },
+                    )
+                    if created:
+                        rel_type_counts["IMPORTS"] += 1
+                        logger.info(f"Adding edge IMPORTS: {src_f} -> {tgt_f}")
+                else:
+                    logger.warning(
+                        f"DML/Python IMPORTS edge skipped (node missing): "
+                        f"{src_f} -> {tgt_f} "
+                        f"(src_exists={G.has_node(src_f)}, tgt_exists={G.has_node(tgt_f)})"
+                    )
 
         for ident, refs in references.items():
             target_nodes = defines.get(ident, set())
 
-            for source, line, end_line, src_file, src_class, src_method in refs:
+            for source, rel_type, line, end_line, src_file, src_class, src_method in refs:
                 for target, target_file_node_name in target_nodes:
                     if source == target:
                         continue
 
-                    if G.has_node(source) and G.has_node(target) and not (source, target) in _extends:
-                        RepoMap.create_relationship(
+                    if G.has_node(source) and G.has_node(target):
+                        mapped_rel_type = _REL_KIND_TO_EDGE_TYPE.get(rel_type, "REFERENCES")
+                        logger.debug(f"Adding edge {mapped_rel_type}: {source} -> {target} (ident={ident})")
+                        created = RepoMap.create_relationship(
                             G,
                             source,
                             target,
-                            "REFERENCES",
+                            mapped_rel_type,
                             seen_relationships,
                             {
                                 "ident": ident,
@@ -1184,23 +1435,34 @@ class RepoMap:
                                 "end_ref_line": end_line,
                             },
                         )
+                        if created:
+                            rel_type_counts[mapped_rel_type] += 1
 
-                    if src_file != target_file_node_name and G.has_node(src_file) and G.has_node(target_file_node_name):
-                        # Add IMPORTS relationship from source file to target file
-                        RepoMap.create_relationship(
-                            G,
-                            src_file,
-                            target_file_node_name,
-                            "IMPORTS",
-                            seen_relationships,
-                            {
-                                "ident": ident,
-                                "ref_line": line,
-                                "end_ref_line": end_line,
-                            },
-                        )
+                        # For cross-file REFERENCES, also emit a file-level IMPORTS edge
+                        # (src_file → target_file_node_name).
+                        if (
+                            mapped_rel_type == "REFERENCES"
+                            and target_file_node_name != src_file
+                            and G.has_node(src_file)
+                            and G.has_node(target_file_node_name)
+                        ):
+                            imp_created = RepoMap.create_relationship(
+                                G,
+                                src_file,
+                                target_file_node_name,
+                                "IMPORTS",
+                                seen_relationships,
+                            )
+                            if imp_created:
+                                rel_type_counts["IMPORTS"] += 1
 
-
+        rel_type_summary = ", ".join(
+            f"{rt}={cnt}" for rt, cnt in sorted(rel_type_counts.items())
+        )
+        logger.info(
+            f"create_graph: relationships created by type — {rel_type_summary or 'none'} "
+            f"(total={sum(rel_type_counts.values())})"
+        )
 
         return G
 

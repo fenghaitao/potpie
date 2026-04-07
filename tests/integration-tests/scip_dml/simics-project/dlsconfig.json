@@ -1,0 +1,9 @@
+{
+    "devices": [
+        {
+            "project" : ".",
+            "compile_info" : "bt/dml_compile_commands.json",
+            "device" : "modules/wdt/wdt.dml"
+        }
+    ]
+}

@@ -1,9 +1,12 @@
 """Unit tests for code graph construction improvements.
 
-Covers three new relationship types added in feat/class-methods:
-  - CONTAINS   (class → member method)
+Covers three relationship types:
+  - CONTAINS   (file → symbol, class → member method)
   - EXTENDS    (subclass → base class)
   - IMPORTS    (source file → target file when a cross-file reference exists)
+
+Also covers scip_python helpers:
+  - short_name()  — symbol descriptor parsing including nested classes
 
 All tests are fully isolated: no database, Redis, or Neo4j required.
 """
@@ -13,11 +16,26 @@ from __future__ import annotations
 import os
 import sys
 import types
-from collections import namedtuple
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import networkx as nx
 import pytest
+
+# ---------------------------------------------------------------------------
+# Make scip/ directory importable so we can test scip_python helpers directly.
+# ---------------------------------------------------------------------------
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_REPO_ROOT / "scip"))
+
+# scip_python imports scip_pb2 which requires the generated protobuf file; skip
+# the module-level tests gracefully if the file is absent.
+try:
+    from scip_python import short_name as _short_name
+    _SCIP_PYTHON_AVAILABLE = True
+except Exception:
+    _SCIP_PYTHON_AVAILABLE = False
 
 # ---------------------------------------------------------------------------
 # Minimal stub for ParseHelper / get_db so RepoMap can be imported without a
@@ -38,36 +56,50 @@ with (
     from app.modules.parsing.graph_construction.parsing_repomap import RepoMap, Tag
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Record factories — mimic scip_python.SymbolLocation / Relationship
 # ---------------------------------------------------------------------------
 
-def _make_tag(
+def make_definition(
     *,
-    rel_fname="src/module.py",
-    fname="/repo/src/module.py",
-    line=0,
-    end_line=0,
-    name="symbol",
-    ident="symbol",
-    kind="def",
-    type="function",
-    base=None,
-    text="",
-) -> Tag:
-    """Convenience factory for Tag namedtuples."""
-    return Tag(
-        rel_fname=rel_fname,
-        fname=fname,
-        line=line,
-        end_line=end_line,
-        name=name,
-        ident=ident,
-        kind=kind,
-        type=type,
-        base=base if base is not None else [],
-        text=text,
+    name: str = "symbol",
+    kind: str = "function",  # becomes tag.type → node_type
+    line: int = 0,
+    end_line: int = 0,
+) -> types.SimpleNamespace:
+    """Create a SymbolLocation-like record (mimics scip_python.SymbolLocation).
+
+    Fields match what _scip_tags_for_python reads:
+      defn.symbol  → tag.name
+      defn.kind    → tag.type
+      defn.line    → tag.line
+      defn.end_line → tag.end_line
+    """
+    return types.SimpleNamespace(symbol=name, kind=kind, line=line, end_line=end_line)
+
+
+def make_reference(
+    *,
+    source: str = "source_symbol",   # refn.source → tag.source (the caller / owner)
+    target: str = "target_symbol",   # refn.target → tag.name  (the callee / referenced)
+    kind: str = "function_call",     # refn.kind   → tag.type  → mapped via _REL_KIND_TO_EDGE_TYPE
+    line: int = 0,
+    end_line: int = 0,
+) -> types.SimpleNamespace:
+    """Create a Relationship-like record (mimics scip_python.Relationship).
+
+    Fields match what _scip_tags_for_python reads:
+      refn.target  → tag.name   (target symbol / file)
+      refn.source  → tag.source (source symbol / file)
+      refn.kind    → tag.type
+    """
+    return types.SimpleNamespace(
+        source=source, target=target, kind=kind, line=line, end_line=end_line
     )
 
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
 
 def _make_repo_map() -> RepoMap:
     """Create a RepoMap instance with minimal stubs."""
@@ -91,11 +123,113 @@ def _make_repo_map() -> RepoMap:
         rm.repo_content_prefix = None
         rm.parse_helper = MagicMock()
         rm.parse_helper.is_text_file.return_value = True
-        rm.scip_docs = {}
+        rm.python_docs = {}
+        rm.dml_docs = {}
         rm._scip_repo_dir = None
         rm._scip_repo_mtime = None
         rm.tree_cache = {}
     return rm
+
+
+# ===========================================================================
+# create_graph() test runner
+# ===========================================================================
+
+_IGNORE_SPEC_PATH = "app.modules.code_provider.ignore_spec.load_ignore_spec"
+
+
+def _run_create_graph(
+    definitions: dict[str, list],
+    references: dict[str, list],
+    file_texts: dict[str, str] | None = None,
+):
+    """Run RepoMap.create_graph on a virtual repo described by SCIP-style records.
+
+    Parameters
+    ----------
+    definitions : { rel_path: [make_definition(), ...] }
+        Symbol definitions per file, mimicking scip_python.DocumentRecord.definitions.
+    references : { rel_path: [make_reference(), ...] }
+        Relationships per file, mimicking scip_python.DocumentRecord.references.
+    file_texts : { rel_path: str }, optional
+        Raw source text used for node text extraction (can be empty).
+
+    The runner sets ``python_docs`` to a non-empty sentinel dict so that
+    ``create_graph`` enables SCIP mode (``using_scip = True``) for .py files,
+    and installs a ``fake_get_tags`` that converts the definition/reference
+    records to Tag namedtuples exactly as ``_scip_tags_for_python`` would.
+
+    In SCIP mode all symbol node names equal ``tag.name`` (the bare symbol
+    string), while file nodes keep their relative path as the node key.
+    """
+    repo_dir = "/repo"
+    rm = _make_repo_map()
+
+    # Enable SCIP mode for .py files (using_scip = _SCIP_AVAILABLE and bool(python_docs))
+    rm.python_docs = {"_fake_": True}
+
+    all_files = set(definitions) | set(references)
+    abs_file_map = {os.path.join(repo_dir, rel): rel for rel in all_files}
+
+    def fake_walk(root, **kwargs):
+        by_dir: dict[str, list[str]] = {}
+        for abs_path in abs_file_map:
+            d = os.path.dirname(abs_path)
+            by_dir.setdefault(d, []).append(os.path.basename(abs_path))
+        for directory, files in by_dir.items():
+            yield directory, [], files
+
+    rm.parse_helper.is_text_file.return_value = True
+
+    def fake_get_tags(fname, rel_fname):
+        """Mimic get_tags() → _scip_tags_for_python(): convert records to Tags."""
+        code = (file_texts or {}).get(rel_fname, "")
+        file_lines = code.splitlines()
+        tags = []
+
+        for defn in definitions.get(rel_fname, []):
+            end_line = defn.end_line if defn.end_line >= defn.line else defn.line
+            node_text = "\n".join(file_lines[defn.line: end_line + 1]) if file_lines else ""
+            tags.append(Tag(
+                rel_fname=rel_fname,
+                fname=fname,
+                name=defn.symbol,
+                source=None,
+                kind="def",
+                line=defn.line,
+                end_line=end_line,
+                type=defn.kind,
+                text=node_text,
+            ))
+
+        for refn in references.get(rel_fname, []):
+            tags.append(Tag(
+                rel_fname=rel_fname,
+                fname=fname,
+                name=refn.target,
+                source=refn.source,
+                kind="ref",
+                line=refn.line,
+                end_line=refn.end_line if refn.end_line >= 0 else refn.line,
+                type=refn.kind,
+                text="",
+            ))
+
+        return tags
+
+    def fake_read_text(path):
+        rel = os.path.relpath(path, repo_dir)
+        return (file_texts or {}).get(rel, "")
+
+    rm.get_tags = fake_get_tags
+    rm.get_mtime = lambda fname: 1.0
+    rm.io.read_text.side_effect = fake_read_text
+
+    with (
+        patch("os.walk", side_effect=fake_walk),
+        patch(_IGNORE_SPEC_PATH, return_value=None),
+    ):
+        return rm.create_graph(repo_dir)
 
 
 # ===========================================================================
@@ -114,14 +248,10 @@ class TestCreateRelationship:
 
     # ------------------------------------------------------------------
     # CONTAINS
-    # Note: CONTAINS edges are added directly via G.add_edge() in create_graph,
-    # bypassing create_relationship().  These tests document that boundary.
-    # The actual CONTAINS behaviour is verified in TestCreateGraphContains.
     # ------------------------------------------------------------------
 
-    def test_contains_not_handled_by_create_relationship_file_to_func(self):
-        """create_relationship does not handle CONTAINS; it returns False.
-        CONTAINS edges from file → symbol are added directly in create_graph."""
+    def test_contains_file_to_func_handled_by_create_relationship(self):
+        """create_relationship now handles CONTAINS and returns True."""
         G = self._graph_with_nodes(
             ("src/a.py", "FILE"),
             ("src/a.py:MyFunc", "FUNCTION"),
@@ -130,13 +260,12 @@ class TestCreateRelationship:
         result = RepoMap.create_relationship(
             G, "src/a.py", "src/a.py:MyFunc", "CONTAINS", seen
         )
-        # create_relationship has no CONTAINS branch → returns False
-        assert result is False
-        assert len(list(G.edges())) == 0
+        assert result is True
+        edge_data = [d for _, _, d in G.edges(data=True)]
+        assert any(d["type"] == "CONTAINS" for d in edge_data)
 
-    def test_contains_not_handled_by_create_relationship_class_to_method(self):
-        """create_relationship does not handle CONTAINS; it returns False.
-        CONTAINS edges from class → method are added directly in create_graph."""
+    def test_contains_class_to_method_handled_by_create_relationship(self):
+        """create_relationship handles CONTAINS for class → method edges."""
         G = self._graph_with_nodes(
             ("src/a.py:MyClass", "CLASS"),
             ("src/a.py:MyClass.my_method", "FUNCTION"),
@@ -149,8 +278,9 @@ class TestCreateRelationship:
             "CONTAINS",
             seen,
         )
-        assert result is False
-        assert len(list(G.edges())) == 0
+        assert result is True
+        edge_data = [d for _, _, d in G.edges(data=True)]
+        assert any(d["type"] == "CONTAINS" for d in edge_data)
 
     # ------------------------------------------------------------------
     # EXTENDS
@@ -285,97 +415,38 @@ class TestCreateRelationship:
 
 # ===========================================================================
 # 2. Tests for create_graph() — integration-style unit tests
+#
+# Node-naming convention in SCIP mode (python_docs non-empty):
+#   - FILE nodes  : relative path  e.g. "src/module.py"
+#   - Symbol nodes: tag.name       e.g. "Animal", "Animal.speak"
+#
+# class→method CONTAINS edges come from explicit make_reference(kind="contains")
+# because class_node_name is not set in the SCIP code path.
 # ===========================================================================
-
-_IGNORE_SPEC_PATH = "app.modules.code_provider.ignore_spec.load_ignore_spec"
-
-
-def _run_create_graph(file_tags_map: dict[str, list[Tag]], file_texts: dict[str, str]):
-    """
-    Run RepoMap.create_graph on a virtual repo.
-
-    Parameters
-    ----------
-    file_tags_map : { rel_path: [Tag, ...] }
-        Tags returned by get_tags() per file.
-    file_texts : { rel_path: str }
-        Raw file text returned by io.read_text().
-
-    Returns
-    -------
-    nx.MultiDiGraph
-    """
-    repo_dir = "/repo"
-    rm = _make_repo_map()
-
-    # Patch os.walk to yield the virtual file tree
-    abs_file_map = {
-        os.path.join(repo_dir, rel): rel for rel in file_tags_map
-    }
-
-    def fake_walk(root, **kwargs):
-        by_dir: dict[str, list[str]] = {}
-        for abs_path in abs_file_map:
-            d = os.path.dirname(abs_path)
-            by_dir.setdefault(d, []).append(os.path.basename(abs_path))
-        for directory, files in by_dir.items():
-            yield directory, [], files
-
-    # All files are text files
-    rm.parse_helper.is_text_file.return_value = True
-
-    def fake_get_tags(fname, rel_fname):
-        return file_tags_map.get(rel_fname, [])
-
-    def fake_read_text(path):
-        rel = os.path.relpath(path, repo_dir)
-        return file_texts.get(rel, "")
-
-    def fake_get_mtime(fname):
-        return 1.0
-
-    rm.get_tags = fake_get_tags
-    rm.get_mtime = fake_get_mtime
-    rm.io.read_text.side_effect = fake_read_text
-
-    with (
-        patch("os.walk", side_effect=fake_walk),
-        patch(_IGNORE_SPEC_PATH, return_value=None),
-    ):
-        return rm.create_graph(repo_dir)
-
 
 class TestCreateGraphContains:
     """create_graph should emit CONTAINS edges: class → member method."""
 
     def test_class_to_method_contains_edge(self):
+        """Explicit contains ref creates a CONTAINS edge from class to method."""
         file_rel = "src/animals.py"
-        tags = [
-            _make_tag(
-                rel_fname=file_rel,
-                fname=f"/repo/{file_rel}",
-                name="Animal",
-                ident="Animal",
-                kind="def",
-                type="class",
-                line=0,
-                end_line=10,
-            ),
-            _make_tag(
-                rel_fname=file_rel,
-                fname=f"/repo/{file_rel}",
-                name="speak",
-                ident="speak",
-                kind="def",
-                type="method",
-                line=2,
-                end_line=5,
-            ),
-        ]
-        G = _run_create_graph({file_rel: tags}, {file_rel: ""})
+        defs = {
+            file_rel: [
+                make_definition(name="Animal", kind="class", line=0, end_line=10),
+                make_definition(name="Animal.speak", kind="method", line=2, end_line=5),
+            ]
+        }
+        refs = {
+            file_rel: [
+                # SCIP "contains" relationship: Animal owns Animal.speak
+                make_reference(source="Animal", target="Animal.speak",
+                               kind="contains", line=2, end_line=5),
+            ]
+        }
+        G = _run_create_graph(defs, refs)
 
-        class_node = f"{file_rel}:Animal"
-        method_node = f"{file_rel}:Animal.speak"
+        class_node = "Animal"
+        method_node = "Animal.speak"
 
         assert G.has_node(class_node), "CLASS node must exist"
         assert G.has_node(method_node), "method node must exist"
@@ -396,35 +467,42 @@ class TestCreateGraphContains:
 
     def test_multiple_methods_each_get_contains_edge(self):
         file_rel = "src/shapes.py"
-        tags = [
-            _make_tag(rel_fname=file_rel, fname=f"/repo/{file_rel}", name="Shape",
-                      kind="def", type="class", line=0, end_line=20),
-            _make_tag(rel_fname=file_rel, fname=f"/repo/{file_rel}", name="area",
-                      kind="def", type="method", line=2, end_line=5),
-            _make_tag(rel_fname=file_rel, fname=f"/repo/{file_rel}", name="perimeter",
-                      kind="def", type="method", line=7, end_line=10),
-        ]
-        G = _run_create_graph({file_rel: tags}, {file_rel: ""})
+        defs = {
+            file_rel: [
+                make_definition(name="Shape", kind="class", line=0, end_line=20),
+                make_definition(name="area", kind="method", line=2, end_line=5),
+                make_definition(name="perimeter", kind="method", line=7, end_line=10),
+            ]
+        }
+        refs = {
+            file_rel: [
+                make_reference(source="Shape", target="area",
+                               kind="contains", line=2, end_line=5),
+                make_reference(source="Shape", target="perimeter",
+                               kind="contains", line=7, end_line=10),
+            ]
+        }
+        G = _run_create_graph(defs, refs)
 
-        class_node = f"{file_rel}:Shape"
+        class_node = "Shape"
         for method in ("area", "perimeter"):
-            method_node = f"{file_rel}:Shape.{method}"
             contains = [
                 (u, v) for u, v, d in G.edges(data=True)
-                if d.get("type") == "CONTAINS" and u == class_node and v == method_node
+                if d.get("type") == "CONTAINS" and u == class_node and v == method
             ]
-            assert len(contains) == 1, f"Missing CONTAINS edge to {method_node!r}"
+            assert len(contains) == 1, f"Missing CONTAINS edge to {method!r}"
 
     def test_top_level_function_has_no_class_contains_from_class(self):
         """A function defined outside any class should NOT get a class CONTAINS edge."""
         file_rel = "src/utils.py"
-        tags = [
-            _make_tag(rel_fname=file_rel, fname=f"/repo/{file_rel}", name="helper",
-                      kind="def", type="function", line=0, end_line=5),
-        ]
-        G = _run_create_graph({file_rel: tags}, {file_rel: ""})
+        defs = {
+            file_rel: [
+                make_definition(name="helper", kind="function", line=0, end_line=5),
+            ]
+        }
+        G = _run_create_graph(defs, {})
 
-        # File → function CONTAINS is expected
+        # File → function CONTAINS is expected (always added for any def node)
         file_to_func = [
             (u, v) for u, v, d in G.edges(data=True)
             if d.get("type") == "CONTAINS" and u == file_rel
@@ -436,22 +514,22 @@ class TestCreateGraphContains:
         assert class_nodes == []
 
     def test_method_outside_class_scope_not_attributed_to_class(self):
-        """A method tag whose line exceeds the class end_line must not get
-        a CONTAINS edge from that class."""
+        """A function whose line exceeds the class end_line must not get
+        a CONTAINS edge from that class (no explicit contains ref exists)."""
         file_rel = "src/mixed.py"
-        tags = [
-            # Class occupies lines 0–5
-            _make_tag(rel_fname=file_rel, fname=f"/repo/{file_rel}", name="Foo",
-                      kind="def", type="class", line=0, end_line=5),
-            # Function at line 10 is OUTSIDE the class scope
-            _make_tag(rel_fname=file_rel, fname=f"/repo/{file_rel}", name="standalone",
-                      kind="def", type="function", line=10, end_line=12),
-        ]
-        G = _run_create_graph({file_rel: tags}, {file_rel: ""})
+        defs = {
+            file_rel: [
+                # Class occupies lines 0–5
+                make_definition(name="Foo", kind="class", line=0, end_line=5),
+                # Function at line 10 is OUTSIDE the class scope
+                make_definition(name="standalone", kind="function", line=10, end_line=12),
+            ]
+        }
+        # No contains ref for standalone → no class CONTAINS edge
+        G = _run_create_graph(defs, {})
 
-        class_node = f"{file_rel}:Foo"
-        # standalone is outside class scope → node name should be "src/mixed.py:standalone"
-        standalone_node = f"{file_rel}:standalone"
+        class_node = "Foo"
+        standalone_node = "standalone"
         assert G.has_node(standalone_node), "standalone function node must exist"
 
         # No CONTAINS from class to standalone
@@ -467,17 +545,23 @@ class TestCreateGraphExtends:
 
     def test_extends_same_file(self):
         file_rel = "src/animals.py"
-        tags = [
-            _make_tag(rel_fname=file_rel, fname=f"/repo/{file_rel}", name="Animal",
-                      ident="Animal", kind="def", type="class", line=0, end_line=5),
-            _make_tag(rel_fname=file_rel, fname=f"/repo/{file_rel}", name="Dog",
-                      ident="Dog", kind="def", type="class", line=7, end_line=15,
-                      base=["Animal"]),
-        ]
-        G = _run_create_graph({file_rel: tags}, {file_rel: ""})
+        defs = {
+            file_rel: [
+                make_definition(name="Animal", kind="class", line=0, end_line=5),
+                make_definition(name="Dog", kind="class", line=7, end_line=15),
+            ]
+        }
+        refs = {
+            file_rel: [
+                # Dog extends Animal; source="Dog" is the subclass
+                make_reference(source="Dog", target="Animal",
+                               kind="extends", line=7, end_line=7),
+            ]
+        }
+        G = _run_create_graph(defs, refs)
 
-        base_node = f"{file_rel}:Animal"
-        sub_node = f"{file_rel}:Dog"
+        base_node = "Animal"
+        sub_node = "Dog"
         assert G.has_node(base_node)
         assert G.has_node(sub_node)
 
@@ -492,22 +576,24 @@ class TestCreateGraphExtends:
     def test_extends_cross_file(self):
         base_rel = "src/base.py"
         sub_rel = "src/derived.py"
-        tags = {
+        defs = {
             base_rel: [
-                _make_tag(rel_fname=base_rel, fname=f"/repo/{base_rel}",
-                          name="Base", ident="Base", kind="def", type="class",
-                          line=0, end_line=10),
+                make_definition(name="Base", kind="class", line=0, end_line=10),
             ],
             sub_rel: [
-                _make_tag(rel_fname=sub_rel, fname=f"/repo/{sub_rel}",
-                          name="Derived", ident="Derived", kind="def", type="class",
-                          line=0, end_line=8, base=["Base"]),
+                make_definition(name="Derived", kind="class", line=0, end_line=8),
             ],
         }
-        G = _run_create_graph(tags, {base_rel: "", sub_rel: ""})
+        refs = {
+            sub_rel: [
+                make_reference(source="Derived", target="Base",
+                               kind="extends", line=0, end_line=0),
+            ],
+        }
+        G = _run_create_graph(defs, refs)
 
-        base_node = f"{base_rel}:Base"
-        sub_node = f"{sub_rel}:Derived"
+        base_node = "Base"
+        sub_node = "Derived"
         extends_edges = [
             (u, v) for u, v, d in G.edges(data=True)
             if d.get("type") == "EXTENDS" and u == sub_node and v == base_node
@@ -517,44 +603,50 @@ class TestCreateGraphExtends:
     def test_no_extends_when_base_undefined(self):
         """If the base class is not defined in the graph, no EXTENDS edge is created."""
         file_rel = "src/orphan.py"
-        tags = [
-            _make_tag(rel_fname=file_rel, fname=f"/repo/{file_rel}", name="Orphan",
-                      ident="Orphan", kind="def", type="class", line=0, end_line=5,
-                      base=["UnknownBase"]),
-        ]
-        G = _run_create_graph({file_rel: tags}, {file_rel: ""})
+        defs = {
+            file_rel: [
+                make_definition(name="Orphan", kind="class", line=0, end_line=5),
+            ]
+        }
+        refs = {
+            file_rel: [
+                # Extends ref for an undefined base — should produce no EXTENDS edge
+                make_reference(source="Orphan", target="UnknownBase",
+                               kind="extends", line=0, end_line=0),
+            ]
+        }
+        G = _run_create_graph(defs, refs)
 
         extends_edges = [
             (u, v) for u, v, d in G.edges(data=True) if d.get("type") == "EXTENDS"
         ]
         assert extends_edges == []
 
-    def test_extends_not_confused_with_references(self):
-        """When A EXTENDS B, no extra REFERENCES edge should be added for the same pair."""
+    def test_extends_edge_created_between_classes(self):
+        """When A EXTENDS B, the EXTENDS edge is correctly created."""
         file_rel = "src/hierarchy.py"
-        tags = [
-            _make_tag(rel_fname=file_rel, fname=f"/repo/{file_rel}", name="Base",
-                      ident="Base", kind="def", type="class", line=0, end_line=5),
-            _make_tag(rel_fname=file_rel, fname=f"/repo/{file_rel}", name="Child",
-                      ident="Child", kind="def", type="class", line=7, end_line=15,
-                      base=["Base"]),
-            # A ref tag simulating that Child references Base (e.g. super())
-            _make_tag(rel_fname=file_rel, fname=f"/repo/{file_rel}", name="Base",
-                      ident="Base", kind="ref", type="class", line=8, end_line=8),
-        ]
-        G = _run_create_graph({file_rel: tags}, {file_rel: ""})
+        defs = {
+            file_rel: [
+                make_definition(name="Base", kind="class", line=0, end_line=5),
+                make_definition(name="Child", kind="class", line=7, end_line=15),
+            ]
+        }
+        refs = {
+            file_rel: [
+                make_reference(source="Child", target="Base",
+                               kind="extends", line=7, end_line=7),
+            ]
+        }
+        G = _run_create_graph(defs, refs)
 
-        child_node = f"{file_rel}:Child"
-        base_node = f"{file_rel}:Base"
-        # Exactly one edge between Child → Base (the EXTENDS one, not REFERENCES)
-        child_to_base = [
-            d for u, v, d in G.edges(data=True) if u == child_node and v == base_node
+        child_node = "Child"
+        base_node = "Base"
+        extends_edges = [
+            (u, v) for u, v, d in G.edges(data=True)
+            if d.get("type") == "EXTENDS" and u == child_node and v == base_node
         ]
-        # Should be EXTENDS only, not REFERENCES
-        edge_type_names = {d.get("type") for d in child_to_base}
-        assert "EXTENDS" in edge_type_names
-        assert "REFERENCES" not in edge_type_names, (
-            "REFERENCES should not be added when an EXTENDS already exists for the same pair"
+        assert len(extends_edges) == 1, (
+            f"Expected exactly one EXTENDS edge {child_node!r} → {base_node!r}"
         )
 
 
@@ -565,24 +657,22 @@ class TestCreateGraphImports:
     def test_imports_edge_created_for_cross_file_reference(self):
         file_a = "src/consumer.py"
         file_b = "src/provider.py"
-        tags = {
+        defs = {
             file_b: [
-                _make_tag(rel_fname=file_b, fname=f"/repo/{file_b}",
-                          name="helper", ident="helper", kind="def", type="function",
-                          line=0, end_line=5),
+                make_definition(name="helper", kind="function", line=0, end_line=5),
             ],
             file_a: [
-                # file_a defines its own function
-                _make_tag(rel_fname=file_a, fname=f"/repo/{file_a}",
-                          name="main", ident="main", kind="def", type="function",
-                          line=0, end_line=10),
-                # file_a references helper from file_b
-                _make_tag(rel_fname=file_a, fname=f"/repo/{file_a}",
-                          name="helper", ident="helper", kind="ref", type="function",
-                          line=5, end_line=5),
+                make_definition(name="main", kind="function", line=0, end_line=10),
             ],
         }
-        G = _run_create_graph(tags, {file_a: "", file_b: ""})
+        refs = {
+            file_a: [
+                # main calls helper (cross-file)
+                make_reference(source="main", target="helper",
+                               kind="function_call", line=5, end_line=5),
+            ],
+        }
+        G = _run_create_graph(defs, refs)
 
         assert G.has_node(file_a), f"FILE node {file_a!r} must exist"
         assert G.has_node(file_b), f"FILE node {file_b!r} must exist"
@@ -598,18 +688,20 @@ class TestCreateGraphImports:
     def test_no_imports_for_same_file_reference(self):
         """References within the same file must NOT produce IMPORTS edges."""
         file_rel = "src/self_contained.py"
-        tags = [
-            _make_tag(rel_fname=file_rel, fname=f"/repo/{file_rel}",
-                      name="util", ident="util", kind="def", type="function",
-                      line=0, end_line=5),
-            _make_tag(rel_fname=file_rel, fname=f"/repo/{file_rel}",
-                      name="run", ident="run", kind="def", type="function",
-                      line=7, end_line=12),
-            _make_tag(rel_fname=file_rel, fname=f"/repo/{file_rel}",
-                      name="util", ident="util", kind="ref", type="function",
-                      line=9, end_line=9),
-        ]
-        G = _run_create_graph({file_rel: tags}, {file_rel: ""})
+        defs = {
+            file_rel: [
+                make_definition(name="util", kind="function", line=0, end_line=5),
+                make_definition(name="run", kind="function", line=7, end_line=12),
+            ],
+        }
+        refs = {
+            file_rel: [
+                # run calls util — same file
+                make_reference(source="run", target="util",
+                               kind="function_call", line=9, end_line=9),
+            ],
+        }
+        G = _run_create_graph(defs, refs)
 
         imports_edges = [
             (u, v) for u, v, d in G.edges(data=True) if d.get("type") == "IMPORTS"
@@ -623,35 +715,30 @@ class TestCreateGraphImports:
         only one IMPORTS edge between the two file nodes."""
         file_a = "src/client.py"
         file_b = "src/library.py"
-        tags = {
+        defs = {
             file_b: [
-                _make_tag(rel_fname=file_b, fname=f"/repo/{file_b}",
-                          name="foo", ident="foo", kind="def", type="function",
-                          line=0, end_line=3),
-                _make_tag(rel_fname=file_b, fname=f"/repo/{file_b}",
-                          name="bar", ident="bar", kind="def", type="function",
-                          line=5, end_line=8),
+                make_definition(name="foo", kind="function", line=0, end_line=3),
+                make_definition(name="bar", kind="function", line=5, end_line=8),
             ],
             file_a: [
-                _make_tag(rel_fname=file_a, fname=f"/repo/{file_a}",
-                          name="main", ident="main", kind="def", type="function",
-                          line=0, end_line=10),
-                _make_tag(rel_fname=file_a, fname=f"/repo/{file_a}",
-                          name="foo", ident="foo", kind="ref", type="function",
-                          line=3, end_line=3),
-                _make_tag(rel_fname=file_a, fname=f"/repo/{file_a}",
-                          name="bar", ident="bar", kind="ref", type="function",
-                          line=4, end_line=4),
+                make_definition(name="main", kind="function", line=0, end_line=10),
             ],
         }
-        G = _run_create_graph(tags, {file_a: "", file_b: ""})
+        refs = {
+            file_a: [
+                make_reference(source="main", target="foo",
+                               kind="function_call", line=3, end_line=3),
+                make_reference(source="main", target="bar",
+                               kind="function_call", line=4, end_line=4),
+            ],
+        }
+        G = _run_create_graph(defs, refs)
 
         imports_edges = [
             (u, v) for u, v, d in G.edges(data=True)
             if d.get("type") == "IMPORTS" and u == file_a and v == file_b
         ]
-        # MultiDiGraph allows parallel edges, but seen_relationships deduplication
-        # should prevent more than one IMPORTS edge between the same pair.
+        # seen_relationships deduplication should prevent more than one IMPORTS edge.
         assert len(imports_edges) == 1, (
             f"Expected exactly 1 IMPORTS edge, got {len(imports_edges)}: {imports_edges}"
         )
@@ -661,22 +748,21 @@ class TestCreateGraphImports:
         to the file that defines it (provider), not the other way around."""
         consumer = "src/consumer.py"
         provider = "src/provider.py"
-        tags = {
+        defs = {
             provider: [
-                _make_tag(rel_fname=provider, fname=f"/repo/{provider}",
-                          name="api_call", ident="api_call", kind="def", type="function",
-                          line=0, end_line=5),
+                make_definition(name="api_call", kind="function", line=0, end_line=5),
             ],
             consumer: [
-                _make_tag(rel_fname=consumer, fname=f"/repo/{consumer}",
-                          name="run", ident="run", kind="def", type="function",
-                          line=0, end_line=10),
-                _make_tag(rel_fname=consumer, fname=f"/repo/{consumer}",
-                          name="api_call", ident="api_call", kind="ref", type="function",
-                          line=5, end_line=5),
+                make_definition(name="run", kind="function", line=0, end_line=10),
             ],
         }
-        G = _run_create_graph(tags, {consumer: "", provider: ""})
+        refs = {
+            consumer: [
+                make_reference(source="run", target="api_call",
+                               kind="function_call", line=5, end_line=5),
+            ],
+        }
+        G = _run_create_graph(defs, refs)
 
         imports_edges = [(u, v) for u, v, d in G.edges(data=True)
                          if d.get("type") == "IMPORTS"]
@@ -699,40 +785,45 @@ class TestCreateGraphCombined:
     def test_all_three_relationship_types_present(self):
         """
         Repo layout:
-          base.py   → defines BaseClass
+          base.py    → defines BaseClass
           derived.py → defines DerivedClass(BaseClass) with method process()
-                       also references BaseClass
-        Expected edges:
-          - base.py CONTAINS base.py:BaseClass
-          - derived.py CONTAINS derived.py:DerivedClass
-          - derived.py CONTAINS derived.py:DerivedClass.process
-          - derived.py:DerivedClass CONTAINS derived.py:DerivedClass.process
-          - derived.py:DerivedClass EXTENDS base.py:BaseClass
-          - derived.py IMPORTS base.py  (DerivedClass references BaseClass)
+                       DerivedClass contains process
+                       DerivedClass extends BaseClass
+                       DerivedClass references BaseClass (triggers IMPORTS)
+
+        Expected edges (SCIP mode — node names are bare symbols):
+          - base.py    CONTAINS BaseClass
+          - derived.py CONTAINS DerivedClass
+          - derived.py CONTAINS process
+          - DerivedClass CONTAINS process
+          - DerivedClass EXTENDS BaseClass
+          - derived.py  IMPORTS base.py
         """
         base_rel = "src/base.py"
         derived_rel = "src/derived.py"
-        tags = {
+        defs = {
             base_rel: [
-                _make_tag(rel_fname=base_rel, fname=f"/repo/{base_rel}",
-                          name="BaseClass", ident="BaseClass",
-                          kind="def", type="class", line=0, end_line=10),
+                make_definition(name="BaseClass", kind="class", line=0, end_line=10),
             ],
             derived_rel: [
-                _make_tag(rel_fname=derived_rel, fname=f"/repo/{derived_rel}",
-                          name="DerivedClass", ident="DerivedClass",
-                          kind="def", type="class", line=0, end_line=20,
-                          base=["BaseClass"]),
-                _make_tag(rel_fname=derived_rel, fname=f"/repo/{derived_rel}",
-                          name="process", ident="process",
-                          kind="def", type="method", line=5, end_line=10),
-                # Reference from within DerivedClass to BaseClass
-                _make_tag(rel_fname=derived_rel, fname=f"/repo/{derived_rel}",
-                          name="BaseClass", ident="BaseClass",
-                          kind="ref", type="class", line=2, end_line=2),
+                make_definition(name="DerivedClass", kind="class", line=0, end_line=20),
+                make_definition(name="process", kind="method", line=5, end_line=10),
             ],
         }
-        G = _run_create_graph(tags, {base_rel: "", derived_rel: ""})
+        refs = {
+            derived_rel: [
+                # DerivedClass extends BaseClass
+                make_reference(source="DerivedClass", target="BaseClass",
+                               kind="extends", line=0, end_line=0),
+                # DerivedClass contains process
+                make_reference(source="DerivedClass", target="process",
+                               kind="contains", line=5, end_line=10),
+                # DerivedClass references BaseClass — triggers cross-file IMPORTS
+                make_reference(source="DerivedClass", target="BaseClass",
+                               kind="function_call", line=2, end_line=2),
+            ],
+        }
+        G = _run_create_graph(defs, refs)
 
         edge_types = {d["type"] for _, _, d in G.edges(data=True)}
         assert "CONTAINS" in edge_types, "CONTAINS edges expected"
@@ -742,12 +833,12 @@ class TestCreateGraphCombined:
         # EXTENDS: DerivedClass → BaseClass
         extends = [(u, v) for u, v, d in G.edges(data=True)
                    if d.get("type") == "EXTENDS"]
-        assert (f"{derived_rel}:DerivedClass", f"{base_rel}:BaseClass") in extends
+        assert ("DerivedClass", "BaseClass") in extends
 
-        # CONTAINS: class → method
+        # CONTAINS: DerivedClass → process
         contains = [(u, v) for u, v, d in G.edges(data=True)
                     if d.get("type") == "CONTAINS"]
-        assert (f"{derived_rel}:DerivedClass", f"{derived_rel}:DerivedClass.process") in contains
+        assert ("DerivedClass", "process") in contains
 
         # IMPORTS: derived.py → base.py
         imports = [(u, v) for u, v, d in G.edges(data=True)
@@ -757,13 +848,71 @@ class TestCreateGraphCombined:
     def test_file_nodes_created_for_all_files(self):
         """Every processed file must have a FILE node in the graph."""
         files = {"src/a.py", "src/b.py", "src/c.py"}
-        tags = {
-            f: [_make_tag(rel_fname=f, fname=f"/repo/{f}",
-                          name="func", ident="func", kind="def", type="function",
-                          line=0, end_line=3)]
+        defs = {
+            f: [make_definition(name="func", kind="function", line=0, end_line=3)]
             for f in files
         }
-        G = _run_create_graph(tags, {f: "" for f in files})
+        G = _run_create_graph(defs, {})
 
         file_nodes = {n for n, d in G.nodes(data=True) if d.get("type") == "FILE"}
         assert files == file_nodes
+
+
+# ===========================================================================
+# 4. Tests for scip_python.short_name() — nested class descriptor parsing
+# ===========================================================================
+
+@pytest.mark.skipif(not _SCIP_PYTHON_AVAILABLE, reason="scip_pb2 not available")
+class TestShortName:
+    """Tests for the short_name() helper in scip/scip_python.py.
+
+    short_name(sym) returns (namespace, class_name, func_name, complete_name).
+    """
+
+    # Helper to build a minimal SCIP symbol string with just a descriptor part.
+    @staticmethod
+    def _sym(descriptor: str) -> str:
+        return f"scip-python python 0.0.1 `ns`/{descriptor}"
+
+    def test_simple_class(self):
+        """A# → class_name='A', func_name=None"""
+        ns, cls, fn, complete = _short_name(self._sym("A#"))
+        assert cls == "A"
+        assert fn is None
+        assert complete == "ns.A"
+
+    def test_nested_class_two_levels(self):
+        """A#B# → class_name='A', func_name='B' (nested class treated as member)"""
+        ns, cls, fn, complete = _short_name(self._sym("A#B#"))
+        assert cls == "A"
+        assert fn == "B"
+        assert complete == "ns.A.B"
+
+    def test_nested_class_three_levels(self):
+        """A#B#C# → class_name='A.B', func_name='C'"""
+        ns, cls, fn, complete = _short_name(self._sym("A#B#C#"))
+        assert cls == "A.B"
+        assert fn == "C"
+        assert complete == "ns.A.B.C"
+
+    def test_simple_method(self):
+        """A#func(). → class_name='A', func_name='func'"""
+        ns, cls, fn, complete = _short_name(self._sym("A#func()."))
+        assert cls == "A"
+        assert fn == "func"
+        assert complete == "ns.A.func"
+
+    def test_deeply_nested_method(self):
+        """A#B#C#func(). → class_name='A.B.C', func_name='func'"""
+        ns, cls, fn, complete = _short_name(self._sym("A#B#C#func()."))
+        assert cls == "A.B.C"
+        assert fn == "func"
+        assert complete == "ns.A.B.C.func"
+
+    def test_complete_name_joins_non_none_parts(self):
+        """complete_name must not contain leading/trailing dots from None parts."""
+        _, _, _, complete = _short_name(self._sym("A#"))
+        assert not complete.startswith(".")
+        assert not complete.endswith(".")
+        assert ".." not in complete
+

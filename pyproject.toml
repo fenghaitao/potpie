@@ -70,6 +70,7 @@ dependencies = [
     "tqdm>=4.67.1",
     "transformers>=4.57.1",
     "tree-sitter>=0.20.4",
+    "tree-sitter-dml",
     "tree-sitter-language-pack>=0.13.0",
     "urllib3>=2.6.3",
     "uuid6>=2025.0.1",
@@ -82,6 +83,7 @@ potpie-cli = "potpie_cli:cli"
 
 [tool.uv.sources]
 pydantic-deep = { path = "pydantic-deepagents", editable = true }
+tree-sitter-dml = { git = "https://github.com/wangli-ustc/tree-sitter-dml.git"}
 
 [dependency-groups]
 cli = [

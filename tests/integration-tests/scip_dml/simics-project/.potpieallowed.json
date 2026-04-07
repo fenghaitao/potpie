@@ -1,0 +1,8 @@
+{
+    "language" : [
+        ".dml"
+    ],
+    "include" : [
+        "modules/wdt"
+    ]
+}

@@ -440,6 +440,33 @@ async def _parse_repo(repo_path: str, branch: str, user_id: str, cleanup: bool, 
             pass
 
         # --force: bypass commit change detection by not passing commit_id to register
+        # ── Early validation: DML SCIP requires dlsconfig.json ─────────────
+        _potpieallowed_path = Path(repo_path) / ".potpieallowed.json"
+        if _potpieallowed_path.exists():
+            try:
+                import json as _json
+                _cfg = _json.loads(_potpieallowed_path.read_text(encoding="utf-8"))
+                _lang_globs = _cfg.get("language", [])
+                _dml_enabled = any(g.strip().endswith(".dml") for g in _lang_globs)
+                if _dml_enabled:
+                    _dlsconfig = Path(repo_path) / "dlsconfig.json"
+                    if not _dlsconfig.exists():
+                        console.print(
+                            f"\n[bold red]❌ Configuration error:[/bold red] "
+                            f".potpieallowed.json enables '*.dml' parsing but "
+                            f"[cyan]dlsconfig.json[/cyan] is missing from the repo root.\n\n"
+                            f"[yellow]How to fix:[/yellow]\n"
+                            f"  • Add [cyan]{_dlsconfig}[/cyan] listing the DML devices to index\n"
+                            f"    (see [dim]docs/scip_dml_design.md[/dim] for the format), or\n"
+                            f"  • Remove [cyan]'*.dml'[/cyan] from the 'language' list in "
+                            f"[cyan].potpieallowed.json[/cyan] to skip DML parsing."
+                        )
+                        raise SystemExit(1)
+            except (SystemExit, KeyboardInterrupt):
+                raise
+            except Exception:
+                pass  # malformed .potpieallowed.json — let downstream handle it
+
         console.print(Panel.fit(
             f"[bold cyan]Repository:[/bold cyan] {repo_name}\n"
             f"[bold cyan]Path:[/bold cyan] {repo_path}\n"
@@ -1152,6 +1179,128 @@ async def _deepwiki_open_wiki(
                 console.print(Markdown(str(node.data.output)))
 
 
+# ============================================================================
+# SIMICS DEVICE WIKI COMMAND
+# ============================================================================
+
+@cli.command(name="device-wiki")
+@click.option('--project', '-p', default=None,
+              help='Project ID (uses last parsed project when omitted)')
+@click.option('--device', '-d', default=None,
+              help='Device name hint (informational; the agent finds the DEVICE node in the graph)')
+@click.option('--output-dir', '-o', default=None,
+              help='Output directory for wiki pages (default: <repo_path>/.repowiki/en/content)')
+def device_wiki(project: Optional[str], device: Optional[str], output_dir: Optional[str]):
+    """
+    📖 Generate wiki documentation for a Simics DML device model.
+
+    Traverses the code knowledge graph for the given project and generates
+    structured Markdown wiki pages covering:
+
+    \b
+      • Device overview and system architecture
+      • Input interfaces (PORT nodes)
+      • Output interfaces (CONNECT nodes)
+      • Register banks, registers, and bit-fields
+      • Event handlers
+      • Device features via template implementations
+      • Hardware-software interaction workflows
+      • Method call graphs and implementation details
+
+    Output is written to <output-dir>/Project Overview/Simics Device <name>/
+
+    \b
+    Examples:
+        potpie-cli device-wiki -p <project-id>
+        potpie-cli device-wiki -p <project-id> -d my_device
+        potpie-cli device-wiki -p <project-id> -o /tmp/wiki
+    """
+    asyncio.run(_device_wiki(project, device, output_dir))
+
+
+async def _device_wiki(
+    project_id: Optional[str],
+    device_hint: Optional[str],
+    output_dir: Optional[str],
+):
+    """Invoke SimicsDeviceWikiAgent and stream output to the console."""
+    try:
+        if not project_id:
+            project_id = _get_last_project()
+            if not project_id:
+                console.print(
+                    "[yellow]No project specified. Use --project <id> or parse a repo first.[/yellow]"
+                )
+                raise click.Abort()
+
+        runtime = await ctx_obj.get_runtime()
+
+        try:
+            agent_handle = runtime.agents.simics_device_wiki_agent
+        except AttributeError:
+            console.print(
+                "[bold red]Error:[/bold red] 'simics_device_wiki_agent' not found. "
+                "Make sure the backend is up-to-date."
+            )
+            raise click.Abort()
+
+        project_info = await runtime.projects.get(project_id)
+        if project_info is None:
+            console.print(f"[bold red]Error:[/bold red] Project '{project_id}' not found.")
+            raise click.Abort()
+
+        # Resolve output directory and expose it to _write_wiki_page via env var
+        if output_dir:
+            wiki_content_dir = str(Path(output_dir).expanduser().resolve())
+        elif project_info.repo_path:
+            wiki_content_dir = str(
+                Path(project_info.repo_path) / ".repowiki" / "en" / "content"
+            )
+        else:
+            wiki_content_dir = str(Path.cwd() / ".repowiki" / "en" / "content")
+
+        os.environ["POTPIE_WIKI_OUTPUT_DIR"] = wiki_content_dir
+
+        device_label = device_hint or "(auto-detect from graph)"
+        console.print(Panel.fit(
+            f"[bold cyan]Project ID:[/bold cyan]  {project_id}\n"
+            f"[bold cyan]Repository:[/bold cyan]  {project_info.repo_name}\n"
+            f"[bold cyan]Device:[/bold cyan]      {device_label}\n"
+            f"[bold cyan]Output:[/bold cyan]      {wiki_content_dir}",
+            title="📖 Simics Device Wiki Generation",
+            border_style="cyan",
+        ))
+
+        query = (
+            f"Generate comprehensive wiki documentation for the Simics DML device model"
+            + (f" '{device_hint}'" if device_hint else "")
+            + f" in project {project_id}."
+        )
+
+        ctx = ChatContext(
+            project_id=project_id,
+            project_name=project_info.repo_name,
+            curr_agent_id="simics_device_wiki_agent",
+            query=query,
+            history=[],
+            user_id=ctx_obj.default_user_id,
+        )
+
+        console.print("\n[bold cyan]📖 Device wiki generation started...[/bold cyan]\n")
+
+        async for chunk in agent_handle.stream(ctx):
+            if chunk.response:
+                console.print(chunk.response, end="", markup=False)
+
+        console.print()
+
+    except click.Abort:
+        raise
+    except Exception as e:
+        console.print(f"[bold red]Error:[/bold red] {e}")
+        raise click.Abort()
+
+
 @cli.command()
 def agents():
     """
@@ -1322,6 +1471,30 @@ async def _remove_project(project_id: str, force: bool):
 
         # Perform deletion
         with console.status("[bold cyan]Deleting project...", spinner="dots"):
+            # Clean up all Neo4j nodes/edges for this project first
+            from app.modules.parsing.graph_construction.code_graph_service import CodeGraphService
+            from app.core.database import get_db
+
+            neo4j_uri = os.environ.get("NEO4J_URI", "bolt://localhost:7687")
+            neo4j_user = os.environ.get("NEO4J_USERNAME", "neo4j")
+            neo4j_password = os.environ.get("NEO4J_PASSWORD", "")
+
+            code_graph_service = None
+            _db_gen = get_db()
+            try:
+                code_graph_service = CodeGraphService(
+                    neo4j_uri, neo4j_user, neo4j_password, next(_db_gen)
+                )
+                await asyncio.to_thread(code_graph_service.cleanup_graph, project_id)
+            except Exception as _cgs_err:
+                console.print(f"[yellow]Warning: Neo4j graph cleanup failed: {_cgs_err}[/yellow]")
+            finally:
+                if code_graph_service is not None:
+                    code_graph_service.close()
+                # Close the generator so get_db()'s finally block runs and
+                # the DB session is properly returned to the connection pool.
+                _db_gen.close()
+
             await runtime.projects.delete(project_id)
 
         console.print(f"\n[bold green]✅ Project '{project_info.repo_name}' successfully deleted![/bold green]")
@@ -1349,7 +1522,11 @@ async def _remove_project(project_id: str, force: bool):
 
 
 async def _remove_all_projects(user_id: str, force: bool):
-    """Remove all projects implementation."""
+    """Remove all projects by delegating to _remove_project() for each one.
+
+    This ensures the Neo4j cleanup_graph step runs for every project,
+    mirroring the single-remove behaviour exactly.
+    """
     try:
         runtime = await ctx_obj.get_runtime()
 
@@ -1394,44 +1571,23 @@ async def _remove_all_projects(user_id: str, force: bool):
                 console.print("[yellow]Deletion cancelled.[/yellow]")
                 return
 
-        # Perform deletion
+        # Delegate to _remove_project() with force=True so the Neo4j
+        # cleanup_graph step and runtime.projects.delete both run for each project.
         deleted_count = 0
         failed_count = 0
 
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            console=console
-        ) as progress:
-            task = progress.add_task(f"[cyan]Deleting {len(projects)} project(s)...", total=len(projects))
-
-            for project in projects:
-                try:
-                    await runtime.projects.delete(project.id)
-                    deleted_count += 1
-                    progress.update(task, advance=1, description=f"[cyan]Deleted {deleted_count}/{len(projects)} projects...")
-                except Exception as e:
-                    console.print(f"[bold red]Failed to delete project '{project.repo_name}':[/bold red] {e}")
-                    failed_count += 1
-                    progress.update(task, advance=1)
+        for project in projects:
+            try:
+                await _remove_project(project.id, force=True)
+                deleted_count += 1
+            except Exception as e:
+                console.print(f"[bold red]Failed to delete project '{project.repo_name}':[/bold red] {e}")
+                failed_count += 1
 
         # Summary
         console.print(f"\n[bold green]✅ Successfully deleted {deleted_count} project(s)![/bold green]")
         if failed_count > 0:
             console.print(f"[bold red]❌ Failed to delete {failed_count} project(s).[/bold red]")
-
-        # Clear last project from config
-        import yaml
-        ctx_obj.config_dir.mkdir(exist_ok=True)
-        config = {}
-        if ctx_obj.config_file.exists():
-            with open(ctx_obj.config_file) as f:
-                config = yaml.safe_load(f) or {}
-        if 'last_project' in config:
-            del config['last_project']
-            with open(ctx_obj.config_file, 'w') as f:
-                yaml.dump(config, f)
-            console.print("[dim]Cleared last used project cache.[/dim]")
 
     except click.Abort:
         raise

@@ -16,8 +16,25 @@ logger = setup_logger(__name__)
 
 class CodeGraphService:
     def __init__(self, neo4j_uri, neo4j_user, neo4j_password, db: Session):
-        self.driver = GraphDatabase.driver(neo4j_uri, auth=(neo4j_user, neo4j_password))
+        self.driver = GraphDatabase.driver(
+            neo4j_uri,
+            auth=(neo4j_user, neo4j_password),
+            # Avoid reusing stale pooled connections after long idle periods.
+            # This is especially important for CLI parse flows, which may sit idle
+            # before the first write/query against Neo4j.
+            connection_timeout=30,
+            liveness_check_timeout=30,
+            max_connection_lifetime=60 * 30,
+            keep_alive=True,
+        )
         self.db = db
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
 
     @staticmethod
     def generate_node_id(path: str, user_id: str):
@@ -126,7 +143,8 @@ class CodeGraphService:
                     labels = ["NODE"]
 
                     # Add specific type label if it's a valid type
-                    if node_type in ["FILE", "CLASS", "FUNCTION", "INTERFACE"]:
+                    if node_type in ["FILE", "CLASS", "FUNCTION", "INTERFACE", \
+                                     "TEMPLATE", "BANK", "REGISTER", "EVENT"]:
                         labels.append(node_type)
 
                     # Prepare node data
