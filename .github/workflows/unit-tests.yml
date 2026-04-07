@@ -8,6 +8,12 @@ on:
     branches:
       - main
 
+# Cancel any in-progress run for the same PR (or branch on push).
+# Pushes to main are grouped by their own unique SHA so they are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 jobs:
   unit-tests:
     name: Run unit tests (Python ${{ matrix.python-version }})
