@@ -193,7 +193,10 @@ jobs:
             echo "All backend services are healthy — skipping start."
           else
             echo "One or more services are unhealthy. Running singularity/start.sh ..."
-            bash singularity/start.sh
+            bash singularity/start.sh || {
+              _start_exit=$?
+              echo "WARNING: singularity/start.sh exited with code ${_start_exit} — services may still be starting; continuing."
+            }
           fi
 
       - name: Run scip_dml integration test
