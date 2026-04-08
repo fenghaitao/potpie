@@ -88,6 +88,18 @@ if [ -f "$POSTMASTER_PID" ]; then
         rm -f "$POSTMASTER_PID"
         # Also remove stale socket lock files
         rm -f "$PG_RUN_DIR"/.s.PGSQL.*.lock "$PG_RUN_DIR"/.s.PGSQL.*
+    else
+        # Postgres is still alive from a previous run (orphaned instance).
+        # Kill it so the new instance can bind its assigned port cleanly.
+        echo "Found live orphaned postgres (PID $STALE_PID) — stopping it..."
+        kill "$STALE_PID" 2>/dev/null || true
+        for _i in 1 2 3 4 5; do
+            sleep 1
+            kill -0 "$STALE_PID" 2>/dev/null || break
+        done
+        kill -9 "$STALE_PID" 2>/dev/null || true
+        rm -f "$POSTMASTER_PID"
+        rm -f "$PG_RUN_DIR"/.s.PGSQL.*.lock "$PG_RUN_DIR"/.s.PGSQL.*
     fi
 fi
 

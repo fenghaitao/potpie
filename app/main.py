@@ -15,6 +15,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.router import router as potpie_api_router
+from app.api.graph_router import router as graph_router
 from app.core.base_model import Base
 from app.core.database import SessionLocal, engine
 from app.core.models import *  # noqa #necessary for models to not give import errors
@@ -182,6 +183,9 @@ class MainApp:
         self.app.include_router(usage_router, prefix="/api/v1/usage", tags=["Usage"])
         self.app.include_router(
             potpie_api_router, prefix="/api/v2", tags=["Potpie API"]
+        )
+        self.app.include_router(
+            graph_router, prefix="/api/v2/graph", tags=["Code Graph"]
         )
         self.app.include_router(
             secret_manager_router, prefix="/api/v1", tags=["Secret Manager"]

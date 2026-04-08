@@ -59,6 +59,12 @@ async def get_api_key_user(
     db: Session = Depends(get_db),
 ) -> dict:
     """Dependency to validate API key and get user info."""
+    # Development-mode shortcut: mirror the same bypass used by check_auth so
+    # that local tooling (pydantic-deep CLI, curl, etc.) works without a key.
+    if not x_api_key and os.getenv("isDevelopmentMode") == "enabled":
+        default_uid = os.getenv("defaultUsername", "defaultuser")
+        return {"user_id": default_uid, "email": f"{default_uid}@potpie.ai", "auth_type": "dev"}
+
     if not x_api_key:
         raise HTTPException(
             status_code=401,
