@@ -3,11 +3,22 @@
 Check if DML objects parsed from .dml files are present in the Neo4j code-graph.
 
 Usage:
-    python check_dml_graph.py --port 7687 --path /path/to/dml/files --device cbb-punit-wb-m4
+    python check_dml_graph.py --path /path/to/dml/files --device cbb-punit-wb-m4
+
+Neo4j connection settings are read from the .env file in the repo root
+(NEO4J_URI, NEO4J_USERNAME, NEO4J_PASSWORD).
 """
 import argparse
+import os
 import sys
 from pathlib import Path
+
+try:
+    from dotenv import load_dotenv
+    # Load .env from the repo root (two levels up from scripts/)
+    load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
+except ImportError:
+    pass  # python-dotenv not installed; rely on variables already in the environment
 
 from tree_sitter import Language, Parser
 from tree_sitter_dml import _binding as tree_sitter_dml
@@ -66,8 +77,11 @@ def parse_dml(path: Path) -> list[tuple[str, str, str]]:
 # Neo4j helpers
 # ---------------------------------------------------------------------------
 
-def make_driver(port: int):
-    return GraphDatabase.driver(f"bolt://127.0.0.1:{port}", auth=("neo4j", "mysecretpassword"))
+def make_driver():
+    uri      = os.environ.get("NEO4J_URI",      "bolt://127.0.0.1:7687")
+    username = os.environ.get("NEO4J_USERNAME",  "neo4j")
+    password = os.environ.get("NEO4J_PASSWORD",  "mysecretpassword")
+    return GraphDatabase.driver(uri, auth=(username, password))
 
 
 def query(driver, cypher: str, **params):
@@ -152,7 +166,6 @@ def check_file(driver, dml_path: Path, device: str, issues: list):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", type=int, default=7687, help="Neo4j bolt port")
     ap.add_argument("--path", required=True, help="Directory containing .dml files")
     ap.add_argument("--device", default="cbb-punit-wb-m4", help="Device name in Neo4j")
     args = ap.parse_args()
@@ -162,7 +175,7 @@ def main():
         print(f"Error: path not found: {dml_root}")
         sys.exit(1)
 
-    driver = make_driver(args.port)
+    driver = make_driver()
     issues = []
 
     # Step 3: check DEVICE node

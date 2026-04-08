@@ -5,6 +5,52 @@ set -e
 SINGULARITY_COMPOSE="$(cd "$(dirname "$0")" && pwd)/singularity-compose/.venv/bin/singularity-compose"
 cd "$(dirname "$0")/.."
 
+# ── Prerequisite tool checks / installation ───────────────────────────────────
+
+# ── cargo (Rust toolchain) ────────────────────────────────────────────────────
+# Required to build dfa/dls binaries from the dml-language-server submodule.
+if ! command -v cargo &>/dev/null; then
+    if [ ! -f "$HOME/.cargo/bin/cargo" ]; then
+        echo "[prereq] cargo not found — installing Rust via rustup ..."
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path
+    fi
+    # Make cargo available in the current shell
+    # shellcheck source=/dev/null
+    source "$HOME/.cargo/env"
+    echo "[prereq] cargo installed: $(cargo --version)"
+else
+    echo "[prereq] cargo already available: $(cargo --version)"
+fi
+
+# ── Node.js / npm (via nvm) ───────────────────────────────────────────────────
+# Required by scip-python (Node.js CLI).
+# Load nvm if available, then ensure the latest LTS Node.js is active.
+# shellcheck source=/dev/null
+[ -s "$HOME/.nvm/nvm.sh" ] && source "$HOME/.nvm/nvm.sh"
+
+if ! command -v nvm &>/dev/null; then
+    echo "[prereq] WARNING: nvm not found — cannot manage Node.js automatically."
+    echo "         Install nvm (https://github.com/nvm-sh/nvm) and re-run start.sh,"
+    echo "         or ensure node/npm are on PATH and install scip-python manually."
+else
+    echo "[prereq] Installing/updating Node.js via nvm ..."
+    nvm install node
+    nvm use node
+    echo "[prereq] node active: $(node --version), npm: $(npm --version)"
+
+    # ── scip-python ──────────────────────────────────────────────────────────
+    # Node.js CLI for SCIP-indexing Python source files.
+    if ! command -v scip-python &>/dev/null; then
+        echo "[prereq] scip-python not found — installing @sourcegraph/scip-python via npm ..."
+        npm install -g @sourcegraph/scip-python
+        echo "[prereq] scip-python installed: $(scip-python --version 2>&1 | head -1)"
+    else
+        echo "[prereq] scip-python already available: $(scip-python --version 2>&1 | head -1)"
+    fi
+fi
+
+# ─────────────────────────────────────────────────────────────────────────────
+
 # Copy .env templates if .env files don't exist
 [ -f .env ] || cp .env.template .env
 [ -f potpie-ui/.env ] || cp potpie-ui/.env.template potpie-ui/.env

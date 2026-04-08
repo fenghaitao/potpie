@@ -2,22 +2,32 @@
 Check Neo4j graph nodes/edges for Python files in a given directory.
 
 Usage:
-    python check_python_graph.py --port 7687 --path /path/to/python/files
+    python check_python_graph.py --path /path/to/python/files --root /repo/root
+
+Neo4j connection settings are read from the .env file in the repo root
+(NEO4J_URI, NEO4J_USERNAME, NEO4J_PASSWORD).
 """
 import argparse
 import ast
 import os
+from pathlib import Path
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=False)
+except ImportError:
+    pass  # python-dotenv not installed; rely on variables already in the environment
+
 from neo4j import GraphDatabase
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--port", type=int, default=7687, help="Neo4j bolt port")
 ap.add_argument("--path", required=True, help="Directory containing Python files to check")
 ap.add_argument("--root", required=True, help="Repo root")
 args = ap.parse_args()
 
-NEO4J_URI = f"bolt://127.0.0.1:{args.port}"
-NEO4J_USER = "neo4j"
-NEO4J_PASS = "mysecretpassword"
+NEO4J_URI  = os.environ.get("NEO4J_URI",      "bolt://127.0.0.1:7687")
+NEO4J_USER = os.environ.get("NEO4J_USERNAME",  "neo4j")
+NEO4J_PASS = os.environ.get("NEO4J_PASSWORD",  "mysecretpassword")
 
 REPO_ROOT = args.root
 TARGET_DIR = args.path

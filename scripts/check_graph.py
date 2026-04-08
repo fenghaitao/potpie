@@ -5,9 +5,9 @@ definition and reference it describes exists in the Neo4j knowledge graph.
 Usage
 -----
     python check_graph.py scip_dml.out [--project-id <id>]
-                                        [--uri bolt://localhost:7687]
-                                        [--user neo4j]
-                                        [--password <pw>]
+
+Neo4j connection settings are read from the .env file in the repo root
+(NEO4J_URI, NEO4J_USERNAME, NEO4J_PASSWORD).
 
 Output
 ------
@@ -19,12 +19,14 @@ import argparse
 import os
 import re
 import sys
+from pathlib import Path
 from typing import List, Tuple
 
 from dotenv import load_dotenv
 from neo4j import GraphDatabase
 
-load_dotenv()
+# Load .env from the repo root (one level up from scripts/)
+load_dotenv(Path(__file__).resolve().parent.parent / ".env", override=False)
 
 # ---------------------------------------------------------------------------
 # Type aliases
@@ -272,21 +274,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Neo4j repoId (default: $POTPIE_PROJECT_ID)",
     )
     p.add_argument(
-        "--uri",
-        default=os.environ.get("NEO4J_URI", "bolt://localhost:7687"),
-        help="Neo4j bolt URI (default: $NEO4J_URI or bolt://localhost:7687)",
-    )
-    p.add_argument(
-        "--user",
-        default=os.environ.get("NEO4J_USERNAME", "neo4j"),
-        help="Neo4j username (default: $NEO4J_USERNAME or neo4j)",
-    )
-    p.add_argument(
-        "--password",
-        default=os.environ.get("NEO4J_PASSWORD", ""),
-        help="Neo4j password (default: $NEO4J_PASSWORD)",
-    )
-    p.add_argument(
         "--parse-only",
         action="store_true",
         help="Only parse and print definitions/references; skip Neo4j checks.",
@@ -320,7 +307,12 @@ def main(argv: list[str] | None = None) -> None:
         )
         sys.exit(1)
 
-    checker = Neo4jChecker(args.uri, args.user, args.password, args.project_id)
+    checker = Neo4jChecker(
+        os.environ.get("NEO4J_URI",      "bolt://localhost:7687"),
+        os.environ.get("NEO4J_USERNAME",  "neo4j"),
+        os.environ.get("NEO4J_PASSWORD",  ""),
+        args.project_id,
+    )
     try:
         n_missing = check_and_report(checker, files, definitions, references)
     finally:
