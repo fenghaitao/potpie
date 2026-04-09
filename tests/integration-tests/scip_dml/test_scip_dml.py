@@ -228,6 +228,48 @@ def _run_workflow(potpie_cli_runner, simics_project_dir: Path) -> None:
         print(f"[{_ts()}] cargo already available at {cargo_bin}")
 
     # ------------------------------------------------------------------
+    # Step 0.2: Remove any pre-existing project entry for this repository
+    # ------------------------------------------------------------------
+    print(f"[{_ts()}] Step 0.2: Checking for existing project entry")
+    list_result = potpie_cli_runner("projects", "list", "--json", check=False)
+    print(f"[{_ts()}] projects list exit code: {list_result.returncode}")
+    if list_result.stdout:
+        print(f"[{_ts()}] projects list stdout:\n{list_result.stdout}")
+    if list_result.stderr:
+        print(f"[{_ts()}] projects list stderr:\n{list_result.stderr}")
+
+    existing_project_id = None
+    try:
+        projects = json.loads(list_result.stdout)
+        repo_name = simics_project_dir.name  # "simics-project"
+        for project in projects:
+            if project.get("repo_name") == repo_name:
+                existing_project_id = project.get("id")
+                break
+    except (json.JSONDecodeError, AttributeError, TypeError) as exc:
+        print(f"[{_ts()}] Failed to parse projects list output: {exc}")
+
+    if existing_project_id:
+        print(
+            f"[{_ts()}] Existing project found for {simics_project_dir.name!r}; "
+            f"removing project_id={existing_project_id}"
+        )
+        remove_result = potpie_cli_runner(
+            "projects", "remove", existing_project_id, "-f", check=False
+        )
+        print(f"[{_ts()}] projects remove exit code: {remove_result.returncode}")
+        if remove_result.stdout:
+            print(f"[{_ts()}] projects remove stdout:\n{remove_result.stdout}")
+        if remove_result.stderr:
+            print(f"[{_ts()}] projects remove stderr:\n{remove_result.stderr}")
+        assert remove_result.returncode == 0, (
+            f"project removal failed (exit {remove_result.returncode}):\n"
+            f"{remove_result.stderr}"
+        )
+    else:
+        print(f"[{_ts()}] No existing project found for {simics_project_dir.name!r}")
+
+    # ------------------------------------------------------------------
     # Step 1: Parse the repository
     # ------------------------------------------------------------------
     print(f"[{_ts()}] Step 1: Parsing repository {simics_project_dir}")
@@ -254,21 +296,9 @@ def _run_workflow(potpie_cli_runner, simics_project_dir: Path) -> None:
     if list_result.stderr:
         print(f"[{_ts()}] projects list stderr:\n{list_result.stderr}")
 
-    # Extract the JSON array from stdout.
-    # - Log lines (from loguru/logfire) precede the JSON and may contain '['.
-    # - Rich console may inject ANSI escape codes even in non-TTY mode.
-    # - Rich may also hard-wrap long lines across multiple physical lines.
-    # Strategy: strip ANSI codes, find the last '[{' (start of a JSON array of
-    # objects), strip all remaining whitespace/newlines, then parse.
-    _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
     project_id = None
     try:
-        clean_stdout = _ANSI_RE.sub("", list_result.stdout)
-        json_start = clean_stdout.rfind("[{")
-        if json_start == -1:
-            raise json.JSONDecodeError("No '[{' found in stdout", clean_stdout, 0)
-        json_text = "".join(clean_stdout[json_start:].split())
-        projects = json.loads(json_text)
+        projects = json.loads(list_result.stdout)
         repo_name = simics_project_dir.name   # "simics-project"
         for project in projects:
             if project["repo_name"] == repo_name:

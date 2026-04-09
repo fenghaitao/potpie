@@ -4,7 +4,6 @@ import secrets
 from typing import Optional
 
 from fastapi import HTTPException
-from google.cloud import secretmanager
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -33,6 +32,8 @@ class APIKeyService:
             )
 
         try:
+            from google.cloud import secretmanager
+
             client = secretmanager.SecretManagerServiceClient()
             return client, project_id
         except Exception as e:

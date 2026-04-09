@@ -347,11 +347,12 @@ class CLIContext:
         self.config_dir = Path.home() / ".potpie"
         self.config_file = self.config_dir / "config.yaml"
 
-    async def get_runtime(self) -> PotpieRuntime:
+    async def get_runtime(self, enable_logfire: bool = True) -> PotpieRuntime:
         """Get or initialize runtime."""
         if self.runtime is None:
-            from app.modules.intelligence.tracing.logfire_tracer import initialize_logfire_tracing
-            initialize_logfire_tracing()
+            if enable_logfire:
+                from app.modules.intelligence.tracing.logfire_tracer import initialize_logfire_tracing
+                initialize_logfire_tracing()
             self.runtime = PotpieRuntime.from_env()
             await self.runtime.initialize()
         return self.runtime
@@ -373,7 +374,11 @@ def cli():
     Build knowledge graphs and chat with your codebase from the command line.
 
     Examples:
-        potpie-cli parse /path/to/repo              # Build knowledge graph
+        potpie-cli parse repo /path/to/repo         # Build knowledge graph
+        potpie-cli lightrag ingest                  # Neo4j -> LightRAG (last project)
+        potpie-cli lightrag query -q "..."          # Query ingested LightRAG graph
+        potpie-cli graph-rag query -q "..."         # Neo4j graph RAG (no LightRAG disk)
+        potpie-cli projects list                    # Show your project IDs (Postgres)
         potpie-cli chat --project <project-id>      # Interactive chat
         potpie-cli ask "How does auth work?" -p <id> # One-shot question
         potpie-cli agents                           # List available agents
@@ -388,9 +393,30 @@ def cli():
 # PARSING COMMANDS (Knowledge Graph Construction)
 # ============================================================================
 
+
+def _resolve_lightrag_project_id_cli(project_id: Optional[str]) -> str:
+    """Resolve project ID for LightRAG CLI (arg → LIGHTRAG_PROJECT_ID → last parse)."""
+    from app.core.config_provider import config_provider
+
+    if project_id:
+        return project_id
+    pid = config_provider.get_lightrag_project_id()
+    if pid:
+        return pid
+    pid = _get_last_project()
+    if pid:
+        return pid
+    console.print(
+        "[yellow]No project ID: set LIGHTRAG_PROJECT_ID in .env, use -p, "
+        "or parse a repo first.[/yellow]"
+    )
+    console.print("Or: potpie-cli projects list")
+    raise click.Abort()
+
+
 @cli.group()
 def parse():
-    """📊 Parse repositories and build knowledge graphs."""
+    """Parse repositories and build knowledge graphs."""
     pass
 
 
@@ -401,7 +427,22 @@ def parse():
 @click.option('--cleanup/--no-cleanup', default=True, help='Clean up existing graph')
 @click.option('--watch', '-w', is_flag=True, help='Watch for changes and re-parse')
 @click.option('--force', '-f', is_flag=True, help='Force reparse even if commit has not changed')
-def parse_repo(repo_path: str, branch: Optional[str], user_id: Optional[str], cleanup: bool, watch: bool, force: bool):
+@click.option(
+    "--lightrag/--no-lightrag",
+    "lightrag_ingest",
+    default=None,
+    help="After inference: run LightRAG ingest (--lightrag), skip it (--no-lightrag), "
+    "or omit to follow LIGHTRAG_INGEST_ENABLED in .env.",
+)
+def parse_repo(
+    repo_path: str,
+    branch: Optional[str],
+    user_id: Optional[str],
+    cleanup: bool,
+    watch: bool,
+    force: bool,
+    lightrag_ingest: Optional[bool],
+):
     """
     Parse a repository and build its knowledge graph.
 
@@ -413,6 +454,8 @@ def parse_repo(repo_path: str, branch: Optional[str], user_id: Optional[str], cl
         potpie-cli parse repo ~/code/app --branch develop
         potpie-cli parse repo . --no-cleanup
         potpie-cli parse repo . --force
+        potpie-cli parse repo . --lightrag
+        potpie-cli parse repo . --no-lightrag
     """
     # Auto-detect current git branch if not specified
     if branch is None:
@@ -421,10 +464,28 @@ def parse_repo(repo_path: str, branch: Optional[str], user_id: Optional[str], cl
             branch = GitRepo(repo_path).active_branch.name
         except Exception:
             branch = 'main'
-    asyncio.run(_parse_repo(repo_path, branch, user_id or ctx_obj.default_user_id, cleanup, watch, force))
+    asyncio.run(
+        _parse_repo(
+            repo_path,
+            branch,
+            user_id or ctx_obj.default_user_id,
+            cleanup,
+            watch,
+            force,
+            lightrag_ingest,
+        )
+    )
 
 
-async def _parse_repo(repo_path: str, branch: str, user_id: str, cleanup: bool, watch: bool, force: bool = False):
+async def _parse_repo(
+    repo_path: str,
+    branch: str,
+    user_id: str,
+    cleanup: bool,
+    watch: bool,
+    force: bool = False,
+    lightrag_ingest: Optional[bool] = None,
+):
     """Implementation of parse repo command."""
     try:
         runtime = await ctx_obj.get_runtime()
@@ -438,6 +499,19 @@ async def _parse_repo(repo_path: str, branch: str, user_id: str, cleanup: bool, 
             commit_id = GitRepo(repo_path).head.commit.hexsha
         except Exception:
             pass
+
+        from app.core.config_provider import config_provider
+
+        if lightrag_ingest is True:
+            lr_line = "[bold cyan]LightRAG ingest:[/bold cyan] Yes [dim](--lightrag)[/dim]"
+        elif lightrag_ingest is False:
+            lr_line = "[bold cyan]LightRAG ingest:[/bold cyan] No [dim](--no-lightrag)[/dim]"
+        else:
+            env_on = config_provider.is_lightrag_ingest_enabled()
+            lr_line = (
+                f"[bold cyan]LightRAG ingest:[/bold cyan] "
+                f"{'Yes' if env_on else 'No'} [dim](from LIGHTRAG_INGEST_ENABLED)[/dim]"
+            )
 
         # --force: bypass commit change detection by not passing commit_id to register
         # ── Early validation: DML SCIP requires dlsconfig.json ─────────────
@@ -472,7 +546,8 @@ async def _parse_repo(repo_path: str, branch: str, user_id: str, cleanup: bool, 
             f"[bold cyan]Path:[/bold cyan] {repo_path}\n"
             f"[bold cyan]Branch:[/bold cyan] {branch}\n"
             f"[bold cyan]Commit:[/bold cyan] {commit_id[:12] if commit_id else 'unknown'}\n"
-            f"[bold cyan]Cleanup:[/bold cyan] {'Yes' if cleanup else 'No'}",
+            f"[bold cyan]Cleanup:[/bold cyan] {'Yes' if cleanup else 'No'}\n"
+            f"{lr_line}",
             title="🔨 Parsing Configuration",
             border_style="cyan"
         ))
@@ -509,6 +584,7 @@ async def _parse_repo(repo_path: str, branch: str, user_id: str, cleanup: bool, 
                 cleanup_graph=cleanup,
                 commit_id=commit_id,
                 force=force,
+                lightrag_ingest=lightrag_ingest,
             )
 
             progress.update(task2, completed=True)
@@ -543,6 +619,8 @@ async def _parse_repo(repo_path: str, branch: str, user_id: str, cleanup: bool, 
             console.print(f"   potpie-cli chat")
             console.print(f"   [dim]# One-shot question[/dim]")
             console.print(f"   potpie-cli ask \"Explain the architecture\" -p {project_id}")
+            console.print(f"   [dim]# LightRAG query[/dim]")
+            console.print(f"   potpie-cli lightrag query -p {project_id} -q \"...\"")
 
         else:
             console.print(f"[bold red]❌ Parsing failed:[/bold red] {result.error_message}")
@@ -605,6 +683,341 @@ async def _parse_status(project_id: Optional[str]):
     except Exception as e:
         console.print(f"[bold red]Error:[/bold red] {e}")
         raise click.Abort()
+
+
+@cli.group()
+def lightrag():
+    """LightRAG: export Neo4j graph to local stores and query it."""
+    pass
+
+
+@lightrag.command("ingest")
+@click.argument("project_id", required=False)
+@click.option(
+    "--project",
+    "-p",
+    "project_option",
+    default=None,
+    help="Project ID (avoids LIGHTRAG_PROJECT_ID in .env). Positional PROJECT_ID overrides this.",
+)
+@click.option(
+    "--user-id",
+    "-u",
+    default=None,
+    help="User ID for LightRAG workspace path (default: CLI default user)",
+)
+def lightrag_ingest_cmd(
+    project_id: Optional[str],
+    project_option: Optional[str],
+    user_id: Optional[str],
+):
+    """
+    Export an existing Neo4j code graph into LightRAG (ainsert_custom_kg).
+
+    Reads NODE rows with non-empty docstring and relationships among them.
+    Writes JsonKV + NanoVectorDB + NetworkX under LIGHTRAG_WORKING_DIR.
+    Does not run parsing or inference; use after a project already has docstrings in Neo4j.
+
+    Project ID: positional argument, then ``-p`` / ``--project``, then LIGHTRAG_PROJECT_ID (.env),
+    then the last project from parse repo (~/.potpie/config.yaml). To list IDs:
+    potpie-cli projects list
+
+    Examples:
+
+        potpie-cli lightrag ingest -p <project-id>
+
+        potpie-cli lightrag ingest
+
+        potpie-cli lightrag ingest <project-id>
+
+        potpie-cli lightrag ingest -u myuser -p <project-id>
+    """
+    resolved = project_id or project_option
+    asyncio.run(_parse_lightrag_ingest(resolved, user_id))
+
+
+async def _parse_lightrag_ingest(
+    project_id: Optional[str],
+    user_id: Optional[str],
+) -> None:
+    from app.core.config_provider import config_provider
+    from app.modules.parsing.lightrag_sync import LightRAGIngestService
+
+    uid = user_id or ctx_obj.default_user_id
+
+    try:
+        project_id = _resolve_lightrag_project_id_cli(project_id)
+
+        neo4j_config = config_provider.get_neo4j_config()
+        if not neo4j_config.get("uri"):
+            console.print("[red]NEO4J_URI is not configured.[/red]")
+            raise click.Abort()
+
+        console.print(
+            Panel.fit(
+                f"[bold cyan]Project ID:[/bold cyan] {project_id}\n"
+                f"[bold cyan]User ID:[/bold cyan] {uid}\n"
+                f"[bold cyan]Working dir:[/bold cyan] {config_provider.get_lightrag_working_dir()}",
+                title="LightRAG ingest",
+                border_style="cyan",
+            )
+        )
+
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            console=console,
+        ) as progress:
+            task = progress.add_task("Exporting Neo4j → LightRAG...", total=None)
+            svc = LightRAGIngestService.from_config(neo4j_config)
+            result = await svc.ingest_project(str(project_id), str(uid))
+            progress.update(task, completed=True)
+
+        if result.get("status") == "skipped":
+            console.print(
+                f"[yellow]Skipped:[/yellow] {result.get('reason', 'no_docstring_nodes')} "
+                f"(no NODE rows with docstring for repoId={project_id})."
+            )
+            return
+
+        table = Table(title="LightRAG ingest", show_header=True, header_style="bold magenta")
+        table.add_column("Field", style="cyan", width=18)
+        table.add_column("Value", style="green")
+        for key in ("status", "workspace", "chunks", "entities", "relationships"):
+            if key in result:
+                table.add_row(key, str(result[key]))
+        console.print(table)
+        console.print("[bold green]Done.[/bold green]")
+
+    except click.Abort:
+        raise
+    except Exception as e:
+        console.print(f"[bold red]Error:[/bold red] {e}")
+        raise click.Abort()
+
+
+@lightrag.command("query")
+@click.option(
+    "--query",
+    "-q",
+    "question",
+    required=True,
+    help="Natural-language question about the code (docstring-based graph)",
+)
+@click.option(
+    "--mode",
+    type=click.Choice(
+        ["local", "global", "hybrid", "mix", "naive", "bypass"],
+        case_sensitive=False,
+    ),
+    default="hybrid",
+    help="LightRAG retrieval mode (default: hybrid)",
+)
+@click.option(
+    "--context-only",
+    is_flag=True,
+    help="Return retrieved context only (no LLM answer synthesis)",
+)
+@click.option(
+    "--user-id",
+    "-u",
+    default=None,
+    help="User ID for workspace path (must match lightrag ingest; default: CLI user)",
+)
+@click.option(
+    "--project",
+    "-p",
+    "project_id",
+    default=None,
+    help="Project ID (avoids LIGHTRAG_PROJECT_ID in .env); default: env or last parsed project",
+)
+def lightrag_query_cmd(
+    question: str,
+    mode: str,
+    context_only: bool,
+    user_id: Optional[str],
+    project_id: Optional[str],
+):
+    """
+    Query the code graph via LightRAG (run ``lightrag ingest`` first).
+
+    Uses LIGHTRAG_WORKING_DIR and the same user/project workspace as ingest.
+    LLM: LIGHTRAG_QUERY_MODEL or CHAT_MODEL / INFERENCE_MODEL (LiteLLM).
+
+    Project ID: ``-p`` / ``--project``, or LIGHTRAG_PROJECT_ID (.env), or last parsed project.
+
+    Examples:
+
+        potpie-cli lightrag query -p <project-id> -q "How does parsing_service work?"
+
+        potpie-cli lightrag query -q "Overall architecture?" --mode global
+    """
+    asyncio.run(_parse_lightrag_query(question, mode, context_only, user_id, project_id))
+
+
+async def _parse_lightrag_query(
+    question: str,
+    mode: str,
+    context_only: bool,
+    user_id: Optional[str],
+    project_id: Optional[str],
+) -> None:
+    from app.core.config_provider import config_provider
+    from app.modules.parsing.lightrag_sync import LightRAGQueryService
+
+    uid = user_id or ctx_obj.default_user_id
+    try:
+        pid = _resolve_lightrag_project_id_cli(project_id)
+        console.print(
+            Panel.fit(
+                f"[bold cyan]Project:[/bold cyan] {pid}\n"
+                f"[bold cyan]User:[/bold cyan] {uid}\n"
+                f"[bold cyan]Mode:[/bold cyan] {mode}\n"
+                f"[bold cyan]Model:[/bold cyan] {config_provider.get_lightrag_query_model()}",
+                title="LightRAG query",
+                border_style="cyan",
+            )
+        )
+        svc = LightRAGQueryService()
+        with console.status("[bold cyan]Querying LightRAG...", spinner="dots"):
+            answer = await svc.query(
+                question,
+                user_id=str(uid),
+                project_id=str(pid),
+                mode=mode.lower(),  # type: ignore[arg-type]
+                only_need_context=context_only,
+            )
+        console.print(Markdown(answer) if answer.strip() else "[dim](empty response)[/dim]")
+    except click.Abort:
+        raise
+    except Exception as e:
+        console.print(f"[bold red]Error:[/bold red] {e}")
+        raise click.Abort()
+
+
+@cli.group("graph-rag")
+def graph_rag():
+    """Neo4j-native graph RAG (no on-disk LightRAG; uses docstring vector index)."""
+    pass
+
+
+@graph_rag.command("query")
+@click.option(
+    "--query",
+    "-q",
+    "question",
+    required=True,
+    help="Natural-language question about the codebase",
+)
+@click.option(
+    "--mode",
+    type=click.Choice(
+        ["naive", "local", "global", "hybrid"],
+        case_sensitive=False,
+    ),
+    default="hybrid",
+    help="Retrieval mode (default: hybrid)",
+)
+@click.option(
+    "--context-only",
+    is_flag=True,
+    help="Print retrieved context only (no answer LLM)",
+)
+@click.option(
+    "--user-id",
+    "-u",
+    default=None,
+    help="User id for project lookup (default: CLI user)",
+)
+@click.option(
+    "--project",
+    "-p",
+    "project_id",
+    default=None,
+    help="Project ID; default from LIGHTRAG_PROJECT_ID or last parsed project",
+)
+def graph_rag_query_cmd(
+    question: str,
+    mode: str,
+    context_only: bool,
+    user_id: Optional[str],
+    project_id: Optional[str],
+):
+    """
+    Query via Neo4j graph + embeddings (compare with ``lightrag query``).
+
+    Requires parsed graph and completed inference (vector index on NODE).
+
+    Examples:
+
+        potpie-cli graph-rag query -p <id> -q "How does parsing work?"
+
+        potpie-cli graph-rag query -q "Architecture overview?" --mode global
+    """
+    asyncio.run(_graph_rag_query(question, mode, context_only, user_id, project_id))
+
+
+async def _graph_rag_query(
+    question: str,
+    mode: str,
+    context_only: bool,
+    user_id: Optional[str],
+    project_id: Optional[str],
+) -> None:
+    import app.core.models  # noqa: F401 — register ORM mappers (Project ↔ User, etc.)
+
+    from app.core.config_provider import config_provider
+    from app.core.database import SessionLocal
+    from app.modules.parsing.knowledge_graph.neo4j_graph_rag import Neo4jGraphRagService
+    from app.modules.projects.projects_service import ProjectService
+
+    uid = user_id or ctx_obj.default_user_id
+    db = SessionLocal()
+    try:
+        raw_pid = project_id
+        if not raw_pid:
+            raw_pid = config_provider.get_lightrag_project_id()
+        if not raw_pid:
+            raw_pid = _get_last_project()
+        if not raw_pid:
+            console.print(
+                "[yellow]No project ID: use -p, set LIGHTRAG_PROJECT_ID, or parse a repo first.[/yellow]"
+            )
+            raise click.Abort()
+        proj = await ProjectService(db).get_project_repo_details_from_db(raw_pid, uid)
+        if not proj:
+            console.print(f"[red]Project not found for user: {raw_pid}[/red]")
+            raise click.Abort()
+        pid = str(proj["id"])
+        console.print(
+            Panel.fit(
+                f"[bold cyan]Project:[/bold cyan] {pid}\n"
+                f"[bold cyan]User:[/bold cyan] {uid}\n"
+                f"[bold cyan]Mode:[/bold cyan] {mode}\n"
+                f"[bold cyan]Model:[/bold cyan] {config_provider.get_graph_rag_query_model()}",
+                title="Neo4j graph RAG",
+                border_style="cyan",
+            )
+        )
+        svc = Neo4jGraphRagService(db, uid)
+        try:
+            with console.status("[bold cyan]Running graph RAG...", spinner="dots"):
+                answer = await svc.query(
+                    question,
+                    project_id=pid,
+                    mode=mode.lower(),  # type: ignore[arg-type]
+                    only_need_context=context_only,
+                )
+        finally:
+            svc.close()
+        console.print(Markdown(answer) if answer.strip() else "[dim](empty response)[/dim]")
+    except click.Abort:
+        raise
+    except Exception as e:
+        console.print(f"[bold red]Error:[/bold red] {e}")
+        raise click.Abort()
+    finally:
+        db.close()
 
 
 # ============================================================================
@@ -810,6 +1223,7 @@ async def _ask(query: str, project_id: Optional[str], agent_id: str, render_mark
                         "get_code_from_probable_node_name",
                         "get_code_file_structure",
                         "ask_knowledge_graph_queries",
+                        "neo4j_graph_rag_query",
                     ]:
                         # Extract file path and content from tool response
                         file_info = {
@@ -1340,69 +1754,109 @@ async def _list_agents():
 
 @cli.group()
 def projects():
-    """
-    📁 Manage projects (list, remove, etc.).
-    """
+    """Manage projects in Postgres (list IDs, remove). Use list to pick a project ID."""
     pass
 
 
 @projects.command(name="list")
-@click.option('--user-id', '-u', help='Filter by user ID')
-@click.option('--json', 'output_json', is_flag=True, default=False,
-              help='Output as JSON array (machine-readable)')
+@click.option(
+    "--user-id",
+    "-u",
+    default=None,
+    help="User ID (default: CLI default user, same as parse repo)",
+)
+@click.option(
+    "--json",
+    "output_json",
+    is_flag=True,
+    default=False,
+    help="Print a JSON array of projects (includes is_last_used)",
+)
 def list_projects_cmd(user_id: Optional[str], output_json: bool):
     """
-    📁 List all registered projects.
+    List registered projects and their IDs (for chat, lightrag ingest, etc.).
+
+    Rows marked * match the last project saved by parse repo (~/.potpie/config.yaml).
     """
     asyncio.run(_list_projects(user_id or ctx_obj.default_user_id, output_json))
 
 
 async def _list_projects(user_id: str, output_json: bool = False):
-    """List all projects."""
+    """List all projects for a user."""
     try:
-        runtime = await ctx_obj.get_runtime()
-        projects = await runtime.projects.list(user_id=user_id)
+        runtime = await ctx_obj.get_runtime(enable_logfire=not output_json)
+        with console.status("[bold cyan]Loading projects...", spinner="dots"):
+            project_rows = await runtime.projects.list(user_id=user_id)
+
+        last_id = _get_last_project()
 
         if output_json:
-            import json as _json
-            console.print(_json.dumps([
-                {
-                    "id": p.id,
-                    "repo_name": p.repo_name,
-                    "branch_name": p.branch_name,
-                    "status": p.status.value,
-                    "repo_path": getattr(p, 'repo_path', '') or '',
-                }
-                for p in projects
-            ]))
+            console.print(
+                json.dumps(
+                    [
+                        {
+                            "id": p.id,
+                            "repo_name": p.repo_name,
+                            "branch_name": p.branch_name,
+                            "status": p.status.value,
+                            "repo_path": getattr(p, "repo_path", "") or "",
+                            "is_last_used": bool(last_id and p.id == last_id),
+                        }
+                        for p in project_rows
+                    ],
+                    indent=2,
+                )
+            )
             return
 
-        if not projects:
-            console.print("[yellow]No projects found.[/yellow]")
-            console.print("Parse a repository first: potpie-cli parse repo /path/to/repo")
+        if not project_rows:
+            console.print(
+                f"[yellow]No projects found[/yellow] for user [cyan]{user_id}[/cyan]."
+            )
+            console.print(
+                "Parse a repository first: [bold]potpie-cli parse repo /path/to/repo[/bold]"
+            )
             return
 
-        table = Table(title="📁 Registered Projects", show_header=True, header_style="bold cyan")
-        table.add_column("Project ID", style="cyan", width=38)
-        table.add_column("Name", style="green", width=25)
-        table.add_column("Branch", style="blue", width=15)
-        table.add_column("Status", style="magenta", width=12)
+        table = Table(
+            title=f"Registered projects ([cyan]{user_id}[/cyan])",
+            show_header=True,
+            header_style="bold cyan",
+        )
+        table.add_column("", width=3)
+        table.add_column("Project ID", style="green", width=38, no_wrap=True)
+        table.add_column("Repository", style="cyan", width=28)
+        table.add_column("Branch", style="blue", width=14)
+        table.add_column("Status", style="magenta", width=14)
 
-        for project in projects:
-            status_emoji = {
-                "READY": "✅",
-                "SUBMITTED": "⏳",
-                "ERROR": "❌"
-            }.get(project.status.value, "❓")
+        status_emoji = {
+            "READY": "✅",
+            "PARSED": "📊",
+            "SUBMITTED": "⏳",
+            "ERROR": "❌",
+            "INFERRING": "🧠",
+            "PROCESSING": "⚙️",
+            "CLONED": "📦",
+        }
 
+        for project in project_rows:
+            sv = (project.status.value or "").upper()
+            emoji = status_emoji.get(sv, "❓")
+            mark = " * " if last_id and project.id == last_id else ""
             table.add_row(
+                mark,
                 project.id,
                 project.repo_name,
-                project.branch_name,
-                f"{status_emoji} {project.status.value}",
+                project.branch_name or "—",
+                f"{emoji} {project.status.value}",
             )
 
         console.print(table)
+        if last_id:
+            console.print(
+                "[dim]* = last project used by this CLI (~/.potpie/config.yaml). "
+                "Use that ID with: potpie-cli lightrag ingest[/dim]"
+            )
 
     except Exception as e:
         console.print(f"[bold red]Error:[/bold red] {e}")

@@ -10,6 +10,8 @@ from dotenv import load_dotenv
 
 load_dotenv(override=False)
 
+from contextlib import asynccontextmanager
+
 import sentry_sdk
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -67,7 +69,14 @@ class MainApp:
             exit(1)
         self.setup_sentry()
         self.setup_tracing()
-        self.app = FastAPI()
+
+        @asynccontextmanager
+        async def lifespan(app: FastAPI):
+            await self.startup_event()
+            yield
+
+        # Starlette 1.0+ removed add_event_handler; use lifespan instead.
+        self.app = FastAPI(lifespan=lifespan)
         self.setup_cors()
         self.setup_logging_middleware()
         self.setup_socket_io()
@@ -235,7 +244,6 @@ class MainApp:
 
     def run(self):
         self.add_health_check()
-        self.app.add_event_handler("startup", self.startup_event)
         return self.app
 
 

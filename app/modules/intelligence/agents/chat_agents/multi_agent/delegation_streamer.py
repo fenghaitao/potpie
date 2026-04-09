@@ -33,6 +33,8 @@ logger = setup_logger(__name__)
 _RETRIEVAL_TOOLS = frozenset({
     "ask_knowledge_graph_queries",
     "AskKnowledgeGraphQueries",
+    "neo4j_graph_rag_query",
+    "Neo4jGraphRAGQuery",
     "get_code_from_multiple_node_ids",
     "GetCodeanddocstringFromMultipleNodeIDs",
     "get_code_from_probable_node_name",

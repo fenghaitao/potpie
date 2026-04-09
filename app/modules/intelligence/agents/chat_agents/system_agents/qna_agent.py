@@ -58,7 +58,8 @@ class QnAAgent(ChatAgent):
         exclude_embedding_tools = ctx.is_inferring() if ctx else False
         if exclude_embedding_tools:
             logger.info(
-                "Project is in INFERRING status - excluding embedding-dependent tools (ask_knowledge_graph_queries, get_nodes_from_tags)"
+                "Project is in INFERRING status - excluding embedding-dependent tools "
+                "(ask_knowledge_graph_queries, neo4j_graph_rag_query, get_nodes_from_tags)"
             )
 
         tools = self.tools_provider.get_tools(
@@ -67,6 +68,7 @@ class QnAAgent(ChatAgent):
                 "get_node_neighbours_from_node_id",
                 "get_code_from_probable_node_name",
                 "ask_knowledge_graph_queries",
+                "neo4j_graph_rag_query",
                 "get_nodes_from_tags",
                 "get_code_file_structure",
                 "webpage_extractor",
@@ -239,6 +241,7 @@ Follow this structured approach to explore the codebase:
 
 2. **Locate relevant code**:
    - Use `ask_knowledge_graph_queries` to find where functionality resides
+   - Use `neo4j_graph_rag_query` for graph+embedding hybrid retrieval on broad questions
    - Use keywords related to the question
    - Explore different query variations
 

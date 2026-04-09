@@ -27,6 +27,9 @@ from app.modules.intelligence.tools.code_query_tools.intelligent_code_graph_tool
 from app.modules.intelligence.tools.kg_based_tools.ask_knowledge_graph_queries_tool import (
     get_ask_knowledge_graph_queries_tool,
 )
+from app.modules.intelligence.tools.kg_based_tools.neo4j_graph_rag_tool import (
+    get_neo4j_graph_rag_query_tool,
+)
 from app.modules.intelligence.tools.kg_based_tools.nl_cypher_query_tool import (
     get_nl_cypher_query_tool,
 )
@@ -120,6 +123,7 @@ class ToolService:
     # These tools require AI-inferenced content (embeddings, tags) that doesn't exist during inference
     EMBEDDING_DEPENDENT_TOOLS = {
         "ask_knowledge_graph_queries",  # Uses vector search which requires embeddings
+        "neo4j_graph_rag_query",  # Neo4j vector index + graph expansion
         "get_nodes_from_tags",  # Uses AI-generated tags which may not exist yet
     }
 
@@ -198,6 +202,9 @@ class ToolService:
                 self.db, self.user_id
             ),
             "ask_knowledge_graph_queries": get_ask_knowledge_graph_queries_tool(
+                self.db, self.user_id
+            ),
+            "neo4j_graph_rag_query": get_neo4j_graph_rag_query_tool(
                 self.db, self.user_id
             ),
             "nl_cypher_query": get_nl_cypher_query_tool(self.db, self.user_id),

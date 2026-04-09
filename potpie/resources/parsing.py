@@ -47,6 +47,7 @@ class ParsingResource(BaseResource):
         cleanup_graph: bool = True,
         commit_id: Optional[str] = None,
         force: bool = False,
+        lightrag_ingest: Optional[bool] = None,
     ) -> ParsingResult:
         """Parse a project and build its knowledge graph.
 
@@ -60,6 +61,8 @@ class ParsingResource(BaseResource):
             cleanup_graph: Whether to remove existing graph data first
             commit_id: Override commit ID for change detection (uses stored value if None)
             force: Skip commit-based change detection and always reparse
+            lightrag_ingest: True/False to force LightRAG post-parse ingest; None uses
+                LIGHTRAG_INGEST_ENABLED
 
         Returns:
             ParsingResult with status and any errors
@@ -116,6 +119,7 @@ class ParsingResource(BaseResource):
                     user_email=user_email,
                     project_id=project_id,
                     cleanup_graph=cleanup_graph,
+                    lightrag_ingest=lightrag_ingest,
                 )
 
                 logger.info(f"Parsing completed for project {project_id}: {result}")

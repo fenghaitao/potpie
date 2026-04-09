@@ -234,5 +234,84 @@ class ConfigProvider:
         """Get code provider password (for Basic Auth)."""
         return os.getenv("CODE_PROVIDER_PASSWORD")
 
+    @staticmethod
+    def is_lightrag_ingest_enabled() -> bool:
+        """Post-parse sync of Neo4j graph into LightRAG (ainsert_custom_kg)."""
+        return os.getenv("LIGHTRAG_INGEST_ENABLED", "false").lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+
+    @staticmethod
+    def get_lightrag_working_dir() -> str:
+        """Directory for LightRAG JsonKV / NanoVectorDB / NetworkX files."""
+        return os.getenv("LIGHTRAG_WORKING_DIR", "lightrag_storage")
+
+    @staticmethod
+    def get_lightrag_embedding_model() -> str:
+        """Sentence-transformers model name; align with inference embeddings when possible."""
+        # Default matches InferenceService (all-MiniLM-L6-v2, 384-d).
+        return os.getenv("LIGHTRAG_EMBEDDING_MODEL", "all-MiniLM-L6-v2")
+
+    @staticmethod
+    def get_lightrag_embedding_dim() -> int:
+        return int(os.getenv("LIGHTRAG_EMBEDDING_DIM", "384"))
+
+    @staticmethod
+    def get_lightrag_project_id() -> Optional[str]:
+        """Default Neo4j repoId for CLI ``lightrag ingest`` when no ID argument."""
+        raw = os.getenv("LIGHTRAG_PROJECT_ID", "").strip()
+        return raw or None
+
+    @staticmethod
+    def get_lightrag_query_model() -> str:
+        """LiteLLM model for ``lightrag query`` (falls back to CHAT_MODEL)."""
+        return (
+            os.getenv("LIGHTRAG_QUERY_MODEL", "").strip()
+            or os.getenv("CHAT_MODEL", "").strip()
+            or os.getenv("INFERENCE_MODEL", "").strip()
+            or "gpt-4o-mini"
+        )
+
+    @staticmethod
+    def get_graph_rag_query_model() -> str:
+        """LiteLLM model for Neo4j-native graph RAG (keywords + answer)."""
+        return (
+            os.getenv("GRAPH_RAG_QUERY_MODEL", "").strip()
+            or os.getenv("CHAT_MODEL", "").strip()
+            or os.getenv("INFERENCE_MODEL", "").strip()
+            or "gpt-4o-mini"
+        )
+
+    @staticmethod
+    def get_graph_rag_vector_top_k() -> int:
+        """Initial vector index hits before merging / expansion."""
+        return int(os.getenv("GRAPH_RAG_VECTOR_TOP_K", "40"))
+
+    @staticmethod
+    def get_graph_rag_context_node_cap() -> int:
+        """Max nodes included in assembled context after ranking."""
+        return int(os.getenv("GRAPH_RAG_CONTEXT_NODE_CAP", "24"))
+
+    @staticmethod
+    def get_graph_rag_neighbor_hops_local() -> int:
+        """Graph expansion hops for local/hybrid modes (1–3)."""
+        return max(1, min(3, int(os.getenv("GRAPH_RAG_NEIGHBOR_HOPS_LOCAL", "2"))))
+
+    @staticmethod
+    def get_graph_rag_keyword_node_limit() -> int:
+        """Cap for keyword-based node matches in Neo4j."""
+        return int(os.getenv("GRAPH_RAG_KEYWORD_NODE_LIMIT", "30"))
+
+    @staticmethod
+    def get_graph_rag_max_context_chars() -> int:
+        """Soft cap on context string length (characters)."""
+        return int(os.getenv("GRAPH_RAG_MAX_CONTEXT_CHARS", "48000"))
+
+    @staticmethod
+    def get_graph_rag_query_temperature() -> float:
+        return float(os.getenv("GRAPH_RAG_QUERY_TEMPERATURE", "0.3"))
+
 
 config_provider = ConfigProvider()

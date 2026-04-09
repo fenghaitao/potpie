@@ -178,18 +178,33 @@ else
     echo "Starting Discovery Server..."
     rm -f "$DISCOVERY_TMP"
     NEO4J_DATA_PATH="${PWD}/singularity/potpie-data/neo4j/data"
+    DISCOVERY_LOG="${SESSION_DIR}/${SESSION_KEY}.discovery.log"
+    # Log stdout/stderr: on failure this explains crashes (imports, uv lock, ports 8765–8775 in use).
+    : >"$DISCOVERY_LOG"
     PYTHONPATH="${PWD}" uv run python -m potpie.discovery \
         --port-file "$DISCOVERY_TMP" \
-        --neo4j-data "$NEO4J_DATA_PATH" &
+        --neo4j-data "$NEO4J_DATA_PATH" >>"$DISCOVERY_LOG" 2>&1 &
     DISCO_PID=$!
 
-    # Wait up to 10 s for the port file to appear (server writes it at bind time).
-    for _i in $(seq 1 20); do
+    # Wait for the port file (written before uvicorn binds). Allow extra time for cold
+    # `uv run` / heavy imports on NFS or first sync.
+    DISCOVERY_STARTUP_WAIT_SEC="${DISCOVERY_STARTUP_WAIT_SEC:-60}"
+    _disco_deadline=$((DISCOVERY_STARTUP_WAIT_SEC * 2))
+    for _i in $(seq 1 "$_disco_deadline"); do
         [ -f "$DISCOVERY_TMP" ] && break
         sleep 0.5
     done
     if [ ! -f "$DISCOVERY_TMP" ]; then
-        echo "ERROR: Discovery Server did not start within 10 s."
+        echo "ERROR: Discovery Server did not write its port file within ${DISCOVERY_STARTUP_WAIT_SEC}s."
+        if kill -0 "$DISCO_PID" 2>/dev/null; then
+            echo "Process ${DISCO_PID} is still running but never wrote ${DISCOVERY_TMP} (stuck during import or uv?)."
+        else
+            echo "Discovery process exited before writing the port file (see log below)."
+        fi
+        echo "Log: ${DISCOVERY_LOG}"
+        tail -n 80 "$DISCOVERY_LOG" 2>/dev/null || true
+        echo "Tip: run manually from repo root: PYTHONPATH=\"\${PWD}\" uv run python -m potpie.discovery --port-file /tmp/potpie-disco.port"
+        kill "$DISCO_PID" 2>/dev/null || true
         exit 1
     fi
     DISCOVERY_PORT=$(cat "$DISCOVERY_TMP")
@@ -383,6 +398,24 @@ echo "Syncing Python environment with uv..."
 if ! uv sync; then
   echo "Error: Failed to synchronize Python dependencies"
   exit 1
+fi
+
+# cryptography ships several Linux wheels (manylinux2014 vs 2_28 / 2_34).  If .venv lives on NFS
+# and was populated on a newer glibc host, imports here can fail with GLIBC_2.33 not found — reinstall
+# selects the wheel for *this* machine.
+_venv_py="${PWD}/.venv/bin/python"
+if ! "$_venv_py" -c "from cryptography.hazmat.bindings import _rust" 2>/dev/null; then
+  echo "cryptography native module failed to load on this host (often wrong wheel from another machine)."
+  echo "Reinstalling cryptography for this platform..."
+  uv sync --reinstall-package cryptography || true
+  if ! "$_venv_py" -c "from cryptography.hazmat.bindings import _rust" 2>/dev/null; then
+    echo "ERROR: cryptography still incompatible with this system's glibc."
+    echo "From repo root on THIS host run:"
+    echo "  uv sync --reinstall-package cryptography"
+    echo "If that fails, force a local build (slow):"
+    echo "  UV_NO_BINARY_PACKAGE=cryptography uv sync --reinstall-package cryptography"
+    exit 1
+  fi
 fi
 
 # Install CLI dependencies (click, rich, pyyaml)

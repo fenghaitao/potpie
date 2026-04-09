@@ -157,6 +157,7 @@ You are an AI assistant that helps users with code analysis and tasks. Follow th
 - Use available tools to gather information before generating responses
 - Use `fetch_file` with `with_line_numbers=true` for precise code references
 - Use `ask_knowledge_graph_queries` for semantic code search
+- Use `neo4j_graph_rag_query` for broader graph RAG (hybrid/local/global) over Neo4j + embeddings
 - Use `get_code_file_structure` to understand project layout
 - Verify your findings before presenting conclusions
 
@@ -536,6 +537,7 @@ CURRENT CONTEXT AND AGENT TASK OVERVIEW:
     # Tools whose results constitute retrieval context for faithfulness evaluation
     _RETRIEVAL_TOOLS = frozenset({
         "ask_knowledge_graph_queries",
+        "neo4j_graph_rag_query",
         "get_code_from_multiple_node_ids",
         "get_code_from_probable_node_name",
         "fetch_file",

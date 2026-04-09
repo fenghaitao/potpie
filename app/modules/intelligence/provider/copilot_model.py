@@ -52,7 +52,6 @@ from app.modules.utils.logger import setup_logger
 
 try:
     from copilot import CopilotClient, PermissionHandler
-    from copilot.types import SessionConfig
     from copilot.generated.session_events import SessionEventType
 except ImportError as e:
     raise ImportError(
@@ -223,7 +222,7 @@ class CopilotModel(Model):
         await self._ensure_client()
         assert self._client is not None  # ensured above
 
-        config: SessionConfig = {
+        config = {
             "on_permission_request": PermissionHandler.approve_all,
             "model": self._model_name_str,
         }
@@ -236,7 +235,7 @@ class CopilotModel(Model):
         if self.excluded_tools is not None:
             config["excluded_tools"] = self.excluded_tools
 
-        return await self._client.create_session(config)
+        return await self._client.create_session(**config)
 
     # ------------------------------------------------------------------ #
     # Message conversion                                                   #

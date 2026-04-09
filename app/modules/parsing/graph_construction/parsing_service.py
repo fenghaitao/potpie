@@ -4,6 +4,7 @@ import time
 import traceback
 from asyncio import create_task
 from contextlib import contextmanager
+from typing import Optional
 
 from fastapi import HTTPException
 from git import Repo
@@ -19,6 +20,9 @@ from app.modules.parsing.graph_construction.parsing_helper import (
     ParsingServiceError,
 )
 from app.modules.parsing.knowledge_graph.inference_service import InferenceService
+from app.modules.parsing.lightrag_sync.lightrag_ingest_service import (
+    LightRAGIngestService,
+)
 from app.modules.projects.projects_schema import ProjectStatusEnum
 from app.modules.projects.projects_service import ProjectService
 from app.modules.search.search_service import SearchService
@@ -109,6 +113,7 @@ class ParsingService:
         user_email: str,
         project_id: str,
         cleanup_graph: bool = True,
+        lightrag_ingest: Optional[bool] = None,
     ):
         # Set up logging context with domain IDs
         with log_context(project_id=str(project_id), user_id=user_id):
@@ -360,6 +365,7 @@ class ParsingService:
                 await self.analyze_directory(
                     extracted_dir, project_id, user_id, self.db, language, user_email,
                     commit_id=repo_details.commit_id,
+                    lightrag_ingest = lightrag_ingest,
                 )
                 message = "The project has been parsed successfully"
                 return {"message": message, "id": project_id}
@@ -446,6 +452,7 @@ class ParsingService:
         language: str,
         user_email: str,
         commit_id: str = None,
+        lightrag_ingest: Optional[bool] = None,
     ):
         logger.info(
             f"ParsingService: Parsing project {project_id}: Analyzing directory: {extracted_dir}"
@@ -535,6 +542,30 @@ class ParsingService:
                     inference_time_seconds=inference_time,
                 )
                 self.inference_service.log_graph_stats(project_id)
+
+                # Step 2b: LightRAG ingest (optional; Neo4j remains canonical)
+                do_lightrag = (
+                    lightrag_ingest
+                    if lightrag_ingest is not None
+                    else config_provider.is_lightrag_ingest_enabled()
+                )
+                if do_lightrag:
+                    lr_start = time.time()
+                    try:
+                        lr = LightRAGIngestService.from_config(neo4j_config)
+                        lr_result = await lr.ingest_project(
+                            str(project_id), str(user_id)
+                        )
+                        logger.info(
+                            "[PARSING] LightRAG ingest finished in %.2fs for project %s: %s",
+                            time.time() - lr_start,
+                            project_id,
+                            lr_result,
+                        )
+                    except Exception:
+                        logger.exception(
+                            f"[PARSING] LightRAG ingest failed (parse continues) project={project_id}"
+                        )
 
                 # Step 3: Final status update
                 final_status_start = time.time()

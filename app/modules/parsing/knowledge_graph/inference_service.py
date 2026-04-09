@@ -7,7 +7,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import tiktoken
 from neo4j import GraphDatabase
-from sentence_transformers import SentenceTransformer
 from sqlalchemy.orm import Session
 
 from app.core.config_provider import config_provider
@@ -28,6 +27,10 @@ from app.modules.parsing.utils.content_hash import (
 from app.modules.projects.projects_schema import ProjectStatusEnum
 from app.modules.projects.projects_service import ProjectService
 from app.modules.search.search_service import SearchService
+from app.modules.parsing.knowledge_graph.code_embedding import (
+    get_embedding_model,
+    preload_embedding_model,
+)
 from app.modules.utils.logger import setup_logger
 
 logger = setup_logger(__name__)
@@ -101,40 +104,6 @@ DOCSTRING_INFERENCE_USER_PROMPT_TEMPLATE = dedent("""
 
     {code_snippets}
 """).strip()
-
-
-# Global singleton for SentenceTransformer to avoid reloading
-_embedding_model = None
-_embedding_model_lock = __import__("threading").Lock()
-
-
-def get_embedding_model():
-    """Get the singleton SentenceTransformer model, loading it only once per process.
-    Thread-safe via double-checked locking."""
-    global _embedding_model
-    if _embedding_model is not None:
-        return _embedding_model
-    with _embedding_model_lock:
-        if _embedding_model is None:
-            logger.info("Loading SentenceTransformer model (first time only)")
-            _embedding_model = SentenceTransformer("all-MiniLM-L6-v2", device="cpu")
-            logger.info("SentenceTransformer model loaded successfully")
-    return _embedding_model
-
-
-def preload_embedding_model() -> bool:
-    """
-    Load and cache the embedding model in the current process.
-    Call this at worker/process startup to avoid mid-task memory spikes
-    (e.g. when semantic search runs without LocalServer).
-    Returns True if the model was loaded or already cached, False on error.
-    """
-    try:
-        get_embedding_model()
-        return True
-    except Exception as e:
-        logger.warning("Failed to preload embedding model: %s", e)
-        return False
 
 
 class InferenceService:

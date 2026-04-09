@@ -22,6 +22,7 @@ cli/momentum_cli/.momentum
 .cursorrules
 /AGENT.md
 /projects/
+lightrag_storage/
 # Ignore PyCharm config
 .idea
 
