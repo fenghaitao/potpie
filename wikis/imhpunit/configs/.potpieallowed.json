@@ -1,0 +1,28 @@
+{
+    "language" : [
+        "*.py",
+        "*.dml"
+    ],
+    "includes" : [
+            "srv-pm/linux64/autogen/devices/dmr-imh2-a0-m4-devs/imh2-punit-fmod-m4",
+            "srv-pm/bt/dmr-imh2-a0-m4-devs/imh2-punit-fmod-m4",
+            "srv-pm/code/imh-punit-wb/punit-wb",
+            "dmr/modules/resetbus-interfaces",
+            "common/code/pmsync-messages/.",
+            "common/code/platform-common/.",
+            "srv-pm/.installation/2015/7.0.0/src/devices/x86-atoms/.",
+            "common/code/platform-common/unified-common-code/reset",
+            "common/code/platform-common/unified-common-code/algorithms",
+            "common/code/platform-common/unified-common-code/libclient-pch",
+            "common/code/platform-common/unified-common-code/signals",
+            "common/code/platform-common/unified-common-code/legacy-templates",
+            "common/code/server/.",
+            "common/modules/iosf-sb-interface/.",
+            "common/modules/pchannel-interface/.",
+            "common/modules/qchannel-interface/.",
+            "common/code/pcode-msg-display-interface/.",
+            "srv-pm/code/pm-instrumentation-common/.",
+            "srv-pm/modules/pm-instrumentation/."
+
+    ]
+}

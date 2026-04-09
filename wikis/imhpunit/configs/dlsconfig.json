@@ -1,0 +1,10 @@
+{
+    "devices": [
+        {
+            "project" : "srv-pm",
+            "compile_info" : "bt/dml_compile_commands.json",
+            "device" : "linux64/autogen/devices/dmr-imh2-a0-m4-devs/imh2-punit-fmod-m4/device.dml"
+        }
+    ]
+}
+

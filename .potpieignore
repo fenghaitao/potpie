@@ -37,6 +37,7 @@ specs/
 thoughts/
 assets/
 deployment/
+wikis/
 
 # Lock/config files at root (not source code)
 uv.lock
