@@ -12,6 +12,10 @@ import httpx
 import litellm.llms.custom_httpx.http_handler as _http_handler
 _http_handler._DEFAULT_TIMEOUT = httpx.Timeout(timeout=60.0, connect=30.0)
 litellm.in_memory_llm_clients_cache.flush_cache()
+# Prefer httpx unless LITELLM_USE_AIOHTTP=1 — avoids aiohttp ClientSession warnings when
+# multiple asyncio contexts or nested callers (e.g. pydantic-deep + in-process Potpie) share the process.
+if os.getenv("LITELLM_USE_AIOHTTP", "").lower() not in ("1", "true", "yes"):
+    litellm.disable_aiohttp_transport = True
 
 from app.core.config_provider import config_provider
 from app.modules.key_management.secret_manager import SecretManager

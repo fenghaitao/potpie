@@ -3,7 +3,7 @@ name = "potpie"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = "==3.13.*"
 dependencies = [
     "aiohttp>=3.13.3",
     "alembic>=1.17.1",
@@ -84,6 +84,7 @@ dependencies = [
     "uuid6>=2025.0.1",
     "uvicorn>=0.38.0",
     "greenlet>=3.3.0",
+    "typer>=0.12.5",
 ]
 
 [project.scripts]

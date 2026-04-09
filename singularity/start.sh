@@ -5,6 +5,16 @@ set -e
 SINGULARITY_COMPOSE="$(cd "$(dirname "$0")" && pwd)/singularity-compose/.venv/bin/singularity-compose"
 cd "$(dirname "$0")/.."
 
+# Initialize git submodules when .gitmodules exists but submodules were not fetched
+# (e.g. clone without --recurse-submodules).  Lines starting with "-" in
+# `git submodule status` mean the submodule is not checked out.
+if [ -f .gitmodules ] && git rev-parse --git-dir &>/dev/null; then
+  if git submodule status 2>/dev/null | grep -q '^-'; then
+    echo "[prereq] Git submodules not checked out — running git submodule update --init --recursive ..."
+    git submodule update --init --recursive
+  fi
+fi
+
 # ── Prerequisite tool checks / installation ───────────────────────────────────
 
 # ── cargo (Rust toolchain) ────────────────────────────────────────────────────
@@ -390,7 +400,7 @@ fi
 # Create virtual environment if it doesn't exist
 if [ ! -d ".venv" ]; then
     echo "Creating virtual environment..."
-    uv venv
+    uv venv --python 3.13
 fi
 
 # Synchronize and create the managed virtual environment if needed

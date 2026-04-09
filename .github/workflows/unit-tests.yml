@@ -104,6 +104,13 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
           ENABLE_MULTI_AGENT: "false"
 
+      - name: Run pydantic-deepagents tests
+        run: |
+          make test-pydantic-deep
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+          UV_LINK_MODE: copy
+
       - name: Run wiki-evaluator skill unit tests
         # Runs the skill's own test suite in isolation (no DB / Redis needed).
         # Uses --noconftest to skip the root conftest.py that requires live services.
