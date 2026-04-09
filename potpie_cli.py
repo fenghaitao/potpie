@@ -146,7 +146,7 @@ def _apply_session_ports() -> None:
         unhealthy.append("redis")
     if not _port_open(ports.get("neo4j_bolt", 0)):
         unhealthy.append("neo4j")
-    if api_port and not _http_get(f"http://127.0.0.1:{api_port}/health"):
+    if api_port and not _http_get(f"http://127.0.0.1:{api_port}/health", timeout=10):
         unhealthy.append("api")
 
     if unhealthy:

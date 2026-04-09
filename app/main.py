@@ -207,17 +207,34 @@ class MainApp:
             knowledge_graph_router, prefix="/api/v1", tags=["Knowledge Graph"]
         )
 
+    # Resolved once at startup so /health never blocks on a git subprocess.
+    _git_version: str = "unknown"
+
+    @classmethod
+    def _resolve_git_version(cls) -> None:
+        """Populate _git_version from the current git HEAD (best-effort)."""
+        try:
+            result = subprocess.run(
+                ["git", "rev-parse", "--short", "HEAD"],
+                cwd=os.path.dirname(__file__),
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                cls._git_version = result.stdout.strip()
+            else:
+                cls._git_version = "unknown"
+        except Exception:
+            cls._git_version = "unknown"
+
     def add_health_check(self):
+        MainApp._resolve_git_version()
+
         @self.app.get("/health", tags=["Health"])
         def health_check():
-            return {
-                "status": "ok",
-                "version": subprocess.check_output(
-                    ["git", "rev-parse", "--short", "HEAD"]
-                )
-                .strip()
-                .decode("utf-8"),
-            }
+            return {"status": "ok", "version": MainApp._git_version}
 
     async def startup_event(self):
         # Database initialization moved here (runs on app start, not import)
