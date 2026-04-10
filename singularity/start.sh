@@ -401,11 +401,17 @@ echo "Redis is up"
 
 echo "Postgres is up - applying database migrations"
 
-# Create momentum database if it doesn't exist
+# Create momentum database if it doesn't exist.
+# Postgres data is persistent across CI runs (singularity/potpie-data/postgres/).
+# On a fresh-start path (down.sh + up.sh) the container restarts but the data
+# directory is preserved, so momentum may already exist.  If the SELECT existence
+# check returns nothing (timing/socket issue right after restart) and CREATE
+# DATABASE is attempted against an already-existing DB, psql exits non-zero and
+# set -e would abort the script.  || true makes "already exists" non-fatal.
 echo "Ensuring database exists..."
 singularity exec instance://postgres1 psql -h /var/run/postgresql -p "${POSTGRES_PORT}" -U postgres -tc \
   "SELECT 1 FROM pg_database WHERE datname = 'momentum'" 2>/dev/null | grep -q 1 || \
-  singularity exec instance://postgres1 psql -h /var/run/postgresql -p "${POSTGRES_PORT}" -U postgres -c "CREATE DATABASE momentum" 2>/dev/null
+  singularity exec instance://postgres1 psql -h /var/run/postgresql -p "${POSTGRES_PORT}" -U postgres -c "CREATE DATABASE momentum" 2>/dev/null || true
 
 # Disable GSSAPI/Kerberos in postgres connection (not supported on this host)
 if [ -n "$POSTGRES_SERVER" ] && [[ "$POSTGRES_SERVER" != *"gssencmode"* ]]; then

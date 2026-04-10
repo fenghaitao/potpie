@@ -41,9 +41,9 @@ jobs:
         # can't be removed while the processes are alive, causing checkout to fail.
         # Stop the backend here (before the workspace is wiped) to release handles.
         run: |
-          # Graceful stop via stop.sh if present from a previous checkout.
-          if [ -f singularity/stop.sh ]; then
-            bash singularity/stop.sh --force 2>/dev/null || true
+          # Graceful stop via Makefile if present from a previous checkout.
+          if [ -f Makefile ]; then
+            make stop-force 2>/dev/null || true
           fi
           # Fallback: kill any gunicorn/celery with open handles in this workspace.
           pkill -f "${GITHUB_WORKSPACE}/.venv/bin/gunicorn" 2>/dev/null || true
@@ -142,7 +142,7 @@ jobs:
 
       - name: Ensure backend services are healthy
         # Check Discovery Server, Postgres, Redis, Neo4j, and API.
-        # If any service is down, call singularity/start.sh which is idempotent:
+        # If any service is down, call make start which is idempotent:
         #   - all healthy  → exits in seconds (reuses existing session)
         #   - some are down → restarts Singularity containers and re-registers
         #   - nothing running → full cold start
@@ -159,10 +159,17 @@ jobs:
             DISCO_PID=$(python3  -c "import json; print(json.load(open('$DISCO_FILE'))['pid'])"  2>/dev/null || true)
           fi
 
-          # Discovery Server alive only if its PID exists AND HTTP health responds.
+          # Discovery Server alive only if its PID exists, belongs to a
+          # potpie.discovery process (guards against PID reuse on a busy runner),
+          # AND HTTP health responds.
           DISCO_OK=false
           if [ -n "$DISCO_PORT" ] && [ -n "$DISCO_PID" ] && kill -0 "$DISCO_PID" 2>/dev/null; then
-            curl -sf "http://127.0.0.1:${DISCO_PORT}/health" >/dev/null 2>&1 && DISCO_OK=true
+            _cmdline=$(tr '\0' ' ' < "/proc/${DISCO_PID}/cmdline" 2>/dev/null || true)
+            if echo "$_cmdline" | grep -Fq "potpie.discovery"; then
+              curl -sf "http://127.0.0.1:${DISCO_PORT}/health" >/dev/null 2>&1 && DISCO_OK=true
+            else
+              echo "PID ${DISCO_PID} is alive but is not a potpie.discovery process — treating Discovery Server as dead."
+            fi
           fi
 
           if $DISCO_OK; then
@@ -199,8 +206,8 @@ jobs:
           if $SERVICES_HEALTHY; then
             echo "All backend services are healthy — skipping start."
           else
-            echo "One or more services are unhealthy. Running singularity/start.sh ..."
-            bash singularity/start.sh
+            echo "One or more services are unhealthy. Running make start ..."
+            make start
           fi
 
       - name: Run scip_dml integration test

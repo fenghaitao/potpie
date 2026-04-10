@@ -8,6 +8,10 @@ start: ## Start the potpie backend (singularity)
 stop: ## Stop the potpie backend (singularity)
 	bash singularity/stop.sh
 
+.PHONY: stop-force
+stop-force: ## Force-stop all potpie sessions and tear down services (singularity)
+	bash singularity/stop.sh --force
+
 .PHONY: test
 test: ## Run potpie unit tests
 	.venv/bin/pytest unit-tests/ -m "not integration" --durations=20
