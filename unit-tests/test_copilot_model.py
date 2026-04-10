@@ -258,7 +258,7 @@ class TestRequest:
         mock_event = _make_session_event("The answer is 42.")
         mock_session = AsyncMock()
         mock_session.send_and_wait = AsyncMock(return_value=mock_event)
-        mock_session.destroy = AsyncMock()
+        mock_session.disconnect = AsyncMock()
 
         with patch.object(model, "_create_session", return_value=mock_session):
             response = await model.request(
@@ -273,7 +273,7 @@ class TestRequest:
         assert "42" in response.parts[0].content
         assert response.model_name == FREE_MODEL
         assert response.provider_name == "copilot"
-        mock_session.destroy.assert_awaited_once()
+        mock_session.disconnect.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_structured_output_returns_tool_call_part(self):
@@ -325,7 +325,7 @@ class TestRequest:
 
         mock_session = AsyncMock()
         mock_session.send_and_wait = AsyncMock(side_effect=RuntimeError("network error"))
-        mock_session.destroy = AsyncMock()
+        mock_session.disconnect = AsyncMock()
 
         with patch.object(model, "_create_session", return_value=mock_session):
             with pytest.raises(RuntimeError, match="network error"):
@@ -335,7 +335,7 @@ class TestRequest:
                     model_request_parameters=_make_mrp(),
                 )
 
-        mock_session.destroy.assert_awaited_once()
+        mock_session.disconnect.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_no_json_in_structured_output_falls_back_to_text(self):

@@ -365,7 +365,7 @@ class ParsingService:
                 await self.analyze_directory(
                     extracted_dir, project_id, user_id, self.db, language, user_email,
                     commit_id=repo_details.commit_id,
-                    lightrag_ingest = lightrag_ingest,
+                    lightrag_ingest=lightrag_ingest,
                 )
                 message = "The project has been parsed successfully"
                 return {"message": message, "id": project_id}

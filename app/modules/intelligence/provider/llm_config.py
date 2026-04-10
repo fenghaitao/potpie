@@ -300,10 +300,13 @@ MODEL_CONFIG_MAP = {
     # ------------------------------------------------------------------ #
 
     # Claude models
+    # context_window = native model limit; prompt_limit = actual Copilot CLI SDK prompt limit.
+    # The SDK enforces 200K for Claude models regardless of their native context window.
     "copilot_cli/claude-sonnet-4.6": {
         "provider": "copilot_cli",
         "auth_provider": "copilot_cli",
         "context_window": 200000,
+        "prompt_limit": 200000,
         "default_params": {"temperature": 0.3},
         "capabilities": {
             "supports_pydantic": True,
@@ -318,6 +321,7 @@ MODEL_CONFIG_MAP = {
         "provider": "copilot_cli",
         "auth_provider": "copilot_cli",
         "context_window": 200000,
+        "prompt_limit": 200000,
         "default_params": {"temperature": 0.3},
         "capabilities": {
             "supports_pydantic": True,
@@ -332,6 +336,7 @@ MODEL_CONFIG_MAP = {
         "provider": "copilot_cli",
         "auth_provider": "copilot_cli",
         "context_window": 200000,
+        "prompt_limit": 200000,
         "default_params": {"temperature": 0.3},
         "capabilities": {
             "supports_pydantic": True,
@@ -346,6 +351,7 @@ MODEL_CONFIG_MAP = {
         "provider": "copilot_cli",
         "auth_provider": "copilot_cli",
         "context_window": 200000,
+        "prompt_limit": 200000,
         "default_params": {"temperature": 0.3},
         "capabilities": {
             "supports_pydantic": True,
@@ -360,6 +366,7 @@ MODEL_CONFIG_MAP = {
         "provider": "copilot_cli",
         "auth_provider": "copilot_cli",
         "context_window": 200000,
+        "prompt_limit": 200000,
         "default_params": {"temperature": 0.3},
         "capabilities": {
             "supports_pydantic": True,
@@ -374,6 +381,7 @@ MODEL_CONFIG_MAP = {
         "provider": "copilot_cli",
         "auth_provider": "copilot_cli",
         "context_window": 200000,
+        "prompt_limit": 200000,
         "default_params": {"temperature": 0.3},
         "capabilities": {
             "supports_pydantic": True,
@@ -385,11 +393,12 @@ MODEL_CONFIG_MAP = {
         "api_version": None,
     },
 
-    # OpenAI GPT models
+    # OpenAI GPT models — context_window matches actual Copilot CLI prompt limit.
     "copilot_cli/gpt-5.2": {
         "provider": "copilot_cli",
         "auth_provider": "copilot_cli",
         "context_window": 128000,
+        "prompt_limit": 128000,
         "default_params": {"temperature": 0.3},
         "capabilities": {
             "supports_pydantic": True,
@@ -404,6 +413,7 @@ MODEL_CONFIG_MAP = {
         "provider": "copilot_cli",
         "auth_provider": "copilot_cli",
         "context_window": 128000,
+        "prompt_limit": 128000,
         "default_params": {"temperature": 0.3},
         "capabilities": {
             "supports_pydantic": True,
@@ -418,6 +428,7 @@ MODEL_CONFIG_MAP = {
         "provider": "copilot_cli",
         "auth_provider": "copilot_cli",
         "context_window": 128000,
+        "prompt_limit": 128000,
         "default_params": {"temperature": 0.3},
         "capabilities": {
             "supports_pydantic": True,
@@ -434,6 +445,7 @@ MODEL_CONFIG_MAP = {
         "provider": "copilot_cli",
         "auth_provider": "copilot_cli",
         "context_window": 1000000,
+        "prompt_limit": 1000000,
         "default_params": {"temperature": 0.3},
         "capabilities": {
             "supports_pydantic": True,
@@ -447,7 +459,8 @@ MODEL_CONFIG_MAP = {
     "copilot_cli/gpt-4.1": {
         "provider": "copilot_cli",
         "auth_provider": "copilot_cli",
-        "context_window": 1047576,
+        "context_window": 64000,
+        "prompt_limit": 64000,
         "default_params": {"temperature": 0.3},
         "capabilities": {
             "supports_pydantic": True,
@@ -593,6 +606,21 @@ def get_context_window(model_string: str) -> Optional[int]:
     """
     config = get_config_for_model(model_string)
     return config.get("context_window")
+
+
+def get_prompt_limit(model_string: str) -> Optional[int]:
+    """Return the actual prompt token limit enforced by the provider for this model.
+
+    For most models this equals context_window. For copilot_cli models the SDK
+    can enforce a lower prompt limit than the model's native context window
+    (e.g. Claude 200K native, but Copilot CLI SDK caps prompts at 128K).
+    An explicit 'prompt_limit' entry in MODEL_CONFIG_MAP overrides context_window.
+
+    Returns:
+        The effective prompt token limit, or None if not configured.
+    """
+    config = get_config_for_model(model_string)
+    return config.get("prompt_limit") or config.get("context_window")
 
 
 def build_llm_provider_config(

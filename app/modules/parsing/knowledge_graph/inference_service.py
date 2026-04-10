@@ -123,10 +123,13 @@ class InferenceService:
         if self.parallel_requests == 0:
             # Auto-detect based on provider
             auth_provider = self.provider_service.inference_config.auth_provider
-            if auth_provider == "github_copilot":
-                # GitHub Copilot: conservative to stay under 150 req/min rate limit
-                self.parallel_requests = int(os.getenv("GITHUB_COPILOT_PARALLEL_REQUESTS", 5))
-                logger.info(f"Using GitHub Copilot with parallel_requests={self.parallel_requests} (rate limit: 150 req/min)")
+            if auth_provider in ("github_copilot", "copilot_cli"):
+                # GitHub Copilot / copilot_cli: conservative parallelism.
+                # Each copilot_cli call spawns a Node.js subprocess (~500 MB RAM).
+                # Running too many concurrently causes OOM kills (exit code 137).
+                # Also respects the 150 req/min API rate limit for github_copilot.
+                self.parallel_requests = int(os.getenv("GITHUB_COPILOT_PARALLEL_REQUESTS", 3))
+                logger.info(f"Using {auth_provider} with parallel_requests={self.parallel_requests} (OOM-safe limit)")
             elif auth_provider in ["anthropic", "openai"]:
                 self.parallel_requests = int(os.getenv("OPENAI_PARALLEL_REQUESTS", 20))
                 logger.info(f"Using {auth_provider} with parallel_requests={self.parallel_requests}")
@@ -146,39 +149,38 @@ class InferenceService:
             logger.warning(f"Failed to initialize cache service: {e}")
             return None
 
+    # Regex for "Code replaced for brevity" reference placeholders.
+    _REFERENCE_RE = re.compile(r"Code replaced for brevity\. See node_id ([a-f0-9]+)")
+
     def _normalize_node_text(
         self, text: str, node_dict: Dict[str, Dict[str, Any]]
     ) -> str:
+        """Normalize node text for stable cache-key hashing.
+
+        Replaces each "Code replaced for brevity. See node_id <ID>" placeholder
+        with a short stable fingerprint derived from the referenced node's raw
+        text (an 8-hex-char prefix of its SHA-256 hash).  This makes the hash
+        deterministic across runs without inlining the full referenced text,
+        which would cause O(N²) string growth for deeply-chained references and
+        leads to multi-GB memory usage on large repos.
         """
-        Normalize node text by resolving references for consistent hashing.
+        import hashlib
+        if not text:
+            return text or ""
 
-        This ensures the same code content produces the same hash across parses,
-        even if referenced nodes have different node_ids.
-        """
-        if text is None:
-            return ""
+        def replace_match(match: re.Match) -> str:
+            ref_id = match.group(1)
+            ref_node = node_dict.get(ref_id)
+            if ref_node:
+                ref_text = ref_node.get("text") or ""
+                # Use a short hash of the raw referenced text as the fingerprint.
+                # This is deterministic regardless of the ref node's own ID and
+                # does not require recursive expansion.
+                fingerprint = hashlib.sha256(ref_text.encode("utf-8", errors="replace")).hexdigest()[:8]
+                return f"Code replaced for brevity. See node_id ref:{fingerprint}"
+            return "Code replaced for brevity. See node_id <REFERENCE>"
 
-        pattern = r"Code replaced for brevity\. See node_id ([a-f0-9]+)"
-        regex = re.compile(pattern)
-
-        def replace_match(match):
-            node_id = match.group(1)
-            if node_id in node_dict and node_dict[node_id].get("text"):
-                # Return full text of referenced node for consistent cache hashing
-                return node_dict[node_id]["text"]
-            else:
-                # Normalize unresolved references to remove node_id dependency
-                return "Code replaced for brevity. See node_id <REFERENCE>"
-
-        previous_text = None
-        current_text = text
-
-        # Recursively resolve nested references
-        while previous_text != current_text:
-            previous_text = current_text
-            current_text = regex.sub(replace_match, current_text)
-
-        return current_text
+        return self._REFERENCE_RE.sub(replace_match, text)
 
     def _lookup_cache_for_nodes(
         self,
@@ -477,33 +479,33 @@ class InferenceService:
             }
 
     def split_large_node(
-        self, node_text: str, node_id: str, max_tokens: int
+        self, node_text: str, node_id: str, max_tokens: int,
+        model: str = INFERENCE_TOKEN_COUNT_MODEL,
     ) -> List[Dict[str, Any]]:
         """
         Split large nodes into processable chunks with context preservation.
 
         Uses incremental token counting for O(n) performance instead of O(n²).
+        For very long single lines (minified code), uses character-based
+        estimation to avoid per-word tokenization overhead.
         """
-        model = "gpt-4"
         max_chunk_tokens = max_tokens // 2  # Reserve space for prompt
+        # Approximate chars-per-token for fast estimation when exact
+        # tokenization is too expensive (e.g. 1.5MB minified lines).
+        CHARS_PER_TOKEN = 4
+        max_chunk_chars = max_chunk_tokens * CHARS_PER_TOKEN
 
         lines = node_text.split("\n")
         chunks = []
-        current_chunk_lines = []
+        current_chunk_lines: List[str] = []
         current_tokens = 0
 
         # Token overhead for newlines (approximately 1 token per newline)
         NEWLINE_OVERHEAD = 1
 
-        for line in lines:
-            # Count tokens for just this line (O(1) per line instead of O(n))
-            line_tokens = self.num_tokens_from_string(line, model)
-
-            # Estimate total: current + new line + newline overhead
-            estimated_total = current_tokens + line_tokens + NEWLINE_OVERHEAD
-
-            if estimated_total > max_chunk_tokens and current_chunk_lines:
-                # Save current chunk and start new one
+        def _flush_chunk():
+            nonlocal current_chunk_lines, current_tokens
+            if current_chunk_lines:
                 chunks.append(
                     {
                         "text": "\n".join(current_chunk_lines),
@@ -513,6 +515,52 @@ class InferenceService:
                         "chunk_index": len(chunks),
                     }
                 )
+                current_chunk_lines = []
+                current_tokens = 0
+
+        for line in lines:
+            line_len = len(line)
+
+            # Fast path for short lines: estimate tokens from char count.
+            if line_len < max_chunk_chars:
+                line_tokens = self.num_tokens_from_string(line, model)
+            else:
+                # Very long line — use char-based estimate to avoid expensive
+                # full tokenization. Will be char-split below anyway.
+                line_tokens = line_len // CHARS_PER_TOKEN
+
+            # A single line exceeds the chunk budget — flush current chunk then
+            # character-split this line (much faster than word-level tokenization
+            # for megabyte-sized minified code).
+            if line_tokens > max_chunk_tokens:
+                _flush_chunk()
+                # Character-based splitting: slice the line into max_chunk_chars
+                # segments.  This is O(n) with no per-word tokenization calls.
+                for pos in range(0, line_len, max_chunk_chars):
+                    segment = line[pos:pos + max_chunk_chars]
+                    if pos + max_chunk_chars < line_len:
+                        # Not the last segment — emit directly.
+                        chunks.append(
+                            {
+                                "text": segment,
+                                "node_id": f"{node_id}_chunk_{len(chunks)}",
+                                "is_chunk": True,
+                                "parent_node_id": node_id,
+                                "chunk_index": len(chunks),
+                            }
+                        )
+                    else:
+                        # Last (possibly partial) segment — carry into line buffer.
+                        current_chunk_lines = [segment]
+                        current_tokens = len(segment) // CHARS_PER_TOKEN
+                continue
+
+            # Estimate total: current + new line + newline overhead
+            estimated_total = current_tokens + line_tokens + NEWLINE_OVERHEAD
+
+            if estimated_total > max_chunk_tokens and current_chunk_lines:
+                # Save current chunk and start new one
+                _flush_chunk()
                 current_chunk_lines = [line]
                 current_tokens = line_tokens
             else:
@@ -531,6 +579,10 @@ class InferenceService:
                 }
             )
 
+        logger.info(
+            f"[SPLIT] node={node_id[:8]} text_chars={len(node_text)} "
+            f"max_tokens={max_tokens} max_chunk_tokens={max_chunk_tokens} produced={len(chunks)} chunks"
+        )
         return chunks
 
     def consolidate_chunk_responses(
@@ -622,13 +674,22 @@ class InferenceService:
         the prompt limit is returned directly.  For standard APIs where input and
         output share a combined context window, the output budget is subtracted.
         """
-        from app.modules.intelligence.provider.llm_config import get_context_window
+        from app.modules.intelligence.provider.llm_config import get_context_window, get_prompt_limit
         model = self.provider_service.inference_config.model
         model_str = (model or "").strip()
         # github_copilot gateway enforces independent limits:
         #   prompt ≤ 64K, completion ≤ 12K (separate, not a shared pool)
         if model_str == "github_copilot/gpt-4o":
             return 64000
+        # copilot_cli SDK: use the explicit prompt_limit from the model config,
+        # which reflects the actual SDK-enforced limit (not the native context
+        # window). E.g. Claude has 200K native context but Copilot CLI caps
+        # prompts at 128K; gpt-4.1 has a much larger prompt limit.
+        # Apply a 6% safety margin to absorb tokenizer drift (tiktoken
+        # undercounts vs the actual server tokenizer by ~3-4%).
+        if model_str.startswith("copilot_cli/"):
+            prompt_limit = get_prompt_limit(model) or 128000
+            return max(8192, int(prompt_limit * 0.94))
         context_window = get_context_window(model) or 128000
         output_budget  = self._get_inference_effective_output_tokens()
         return max(8192, context_window - output_budget)
@@ -637,7 +698,7 @@ class InferenceService:
         self,
         nodes: List[Dict],
         max_tokens: int = None,
-        model: str = "gpt-4",
+        model: str = INFERENCE_TOKEN_COUNT_MODEL,  # Must match tokenizer used in split_large_node and generate_response
         project_id: Optional[str] = None,
     ) -> List[List[DocstringRequest]]:
         """
@@ -674,20 +735,69 @@ class InferenceService:
             nodes_skipped_uncacheable=nodes_skipped_uncacheable,
         )
 
+        # Compute the prompt skeleton overhead once (system message + user template
+        # with empty code_snippets).  The split threshold is therefore the budget
+        # that remains for a single node's formatted snippet, which exactly matches
+        # the condition that triggers the skip-guard in generate_response.
+        prompt_overhead = (
+            self.num_tokens_from_string(DOCSTRING_INFERENCE_SYSTEM_MESSAGE, model)
+            + self.num_tokens_from_string(
+                DOCSTRING_INFERENCE_USER_PROMPT_TEMPLATE.format(code_snippets=""),
+                model,
+            )
+        )
+        # per-node budget: how many snippet tokens fit before the skip guard fires
+        node_budget = max(1, max_tokens - prompt_overhead)
+
+        # Character-based early skip: nodes larger than this are almost certainly
+        # minified bundles, generated code, or data blobs that (a) won't produce
+        # useful docstrings and (b) are extremely expensive to tokenize.
+        # Rule of thumb: 1 token ≈ 4 chars → node_budget * 4 chars is the neutral
+        # estimate.  Apply 0.94 safety margin (matching the token-limit margin) so
+        # that borderline nodes don't slip through, get tokenized, and overflow.
+        max_node_chars = int(os.environ.get("INFERENCE_MAX_NODE_CHARS", str(int(node_budget * 4 * 0.94))))
+
         requests: List[DocstringRequest] = []
+        skipped_too_large = 0
         for node in nodes_needing_inference:
-            text = node.get("normalized_text")
+            # Use the raw original text for the LLM prompt — the normalized text
+            # is only needed for cache-key hashing (done in _lookup_cache_for_nodes).
+            # Using raw text avoids duplicating potentially-large expanded strings.
+            text = node.get("text", "")
             if not text:
-                text = self._normalize_node_text(node.get("text", ""), node_dict)
-                node["normalized_text"] = text
+                continue
 
-            node_tokens = self.num_tokens_from_string(text, model)
+            # Release the normalized text from the node dict as soon as it is no
+            # longer needed.  The content_hash already captures everything the
+            # normalized text was used for (cache lookup); keeping the string
+            # around just wastes memory.
+            node.pop("normalized_text", None)
 
-            if node_tokens > max_tokens:
-                logger.debug(
-                    f"Node {node['node_id'][:8]} exceeds token limit ({node_tokens}). Splitting..."
+            # Fast character-length check — avoids expensive tokenization on
+            # giant minified JS bundles (1.5MB swagger-ui-bundle.js etc.).
+            if len(text) > max_node_chars:
+                skipped_too_large += 1
+                if skipped_too_large <= 5:  # log first 5 only
+                    logger.info(
+                        f"[SKIP_LARGE] Node {node['node_id'][:8]} text is {len(text)} chars "
+                        f"(> {max_node_chars} limit). Skipping — likely minified/generated code.",
+                        project_id=project_id,
+                    )
+                continue
+
+            # Count the formatted form (how the node appears in the prompt) —
+            # this is the value directly compared against node_budget.
+            formatted_tokens = self.num_tokens_from_string(
+                f"node_id: {node['node_id']} \n```\n{text}\n```\n\n ", model
+            )
+
+            if formatted_tokens > node_budget:
+                logger.info(
+                    f"[SPLIT] Node {node['node_id'][:8]} formatted_tokens={formatted_tokens} > "
+                    f"node_budget={node_budget}. Splitting...",
+                    project_id=project_id,
                 )
-                for chunk in self.split_large_node(text, node["node_id"], max_tokens):
+                for chunk in self.split_large_node(text, node["node_id"], node_budget * 2, model):
                     requests.append(DocstringRequest(
                         node_id=chunk["node_id"],
                         text=chunk["text"],
@@ -712,6 +822,13 @@ class InferenceService:
                         "file_path": node.get("file_path"),
                     },
                 ))
+
+        if skipped_too_large:
+            logger.info(
+                f"[BATCHING] Skipped {skipped_too_large} nodes exceeding {max_node_chars} chars "
+                f"(likely minified/generated code)",
+                project_id=project_id,
+            )
 
         return self._build_batches(requests, project_id=project_id)
 
@@ -795,8 +912,16 @@ class InferenceService:
             input_safety_margin = 2000
         input_pack_budget = max(4096, input_budget - input_safety_margin)
 
-        # Derive max_nodes from both budgets using the actual average snippet size.
-        avg_snippet         = max(1, sum(counts) // len(counts))
+        # Derive max_nodes from both budgets using the median snippet size.
+        # Using the mean is skewed by very large outlier nodes; the median gives
+        # a representative size for the typical node and allows proper batching.
+        sorted_counts = sorted(counts)
+        mid = len(sorted_counts) // 2
+        avg_snippet = max(1, (
+            sorted_counts[mid]
+            if len(sorted_counts) % 2
+            else (sorted_counts[mid - 1] + sorted_counts[mid]) // 2
+        ))
         max_nodes_by_input  = max(1, (input_pack_budget - prompt_overhead) // avg_snippet)
         max_nodes_by_output = max(1, (output_budget - JSON_ENVELOPE)   // output_per_node)
         max_nodes           = min(max_nodes_by_input, max_nodes_by_output)
@@ -1121,12 +1246,14 @@ class InferenceService:
         ]
 
         # Perform bulk insert
+        indexed_count = len(nodes_to_index)
         await self.search_service.bulk_create_search_indices(nodes_to_index)
+        del nodes_to_index
         search_index_time = time.time() - search_index_start
         logger.info(
-            f"[INFERENCE] Created search indices over {len(nodes_to_index)} nodes in {search_index_time:.2f}s",
+            f"[INFERENCE] Created search indices over {indexed_count} nodes in {search_index_time:.2f}s",
             project_id=repo_id,
-            indexed_nodes=len(nodes_to_index),
+            indexed_nodes=indexed_count,
             search_index_time_seconds=search_index_time,
         )
 
@@ -1177,6 +1304,11 @@ class InferenceService:
 
         cache_lookup_time = time.time() - cache_lookup_start
 
+        # normalized_text was needed only for hashing — drop it from every node
+        # dict now so it doesn't consume memory through steps 4 and 5.
+        for n in nodes:
+            n.pop("normalized_text", None)
+
         # Verify cache state after lookup
         nodes_with_cached_inference = sum(1 for n in nodes if n.get("cached_inference"))
         nodes_with_should_cache = sum(1 for n in nodes if n.get("should_cache"))
@@ -1226,6 +1358,12 @@ class InferenceService:
             cached_nodes_count=cached_updated,
             cached_process_time_seconds=cached_process_time,
         )
+
+        # nodes / node_dict / cached_nodes are no longer needed — the texts they
+        # contain are already duplicated into the DocstringRequest objects inside
+        # `batches`.  Releasing these now can save several GB for large repos.
+        cached_nodes_count = len(cached_nodes)
+        del cached_nodes, nodes, node_dict
 
         all_docstrings = {"docstrings": []}
         total_cache_stored_count = 0
@@ -1372,17 +1510,46 @@ class InferenceService:
                     )
                     return [], list(batch)
 
-        # ── Phase 1: Primary LLM pass (all batches in parallel) ─────────────────
-        total_primary = len(batches)
-        primary_results = await asyncio.gather(
-            *[process_batch(b, i, total_primary, "primary") for i, b in enumerate(batches)]
-        )
-        all_skipped: List[DocstringRequest] = []
-        for docs, skipped in primary_results:
-            all_docstrings["docstrings"].extend(docs)
-            all_skipped.extend(skipped)
+        # ── Phase 1: Primary LLM pass ────────────────────────────────────────────
+        # Process batches in fixed-size chunks rather than scheduling every batch
+        # as a coroutine simultaneously.  With asyncio.gather over all N batches
+        # the event-loop holds N coroutine frames — and the DocstringRequest.text
+        # references they capture — alive at once, which can consume tens of GB of
+        # virtual address space for large repos (7 000+ batches × several KB per
+        # node text).  Processing chunk-by-chunk caps in-flight memory to
+        # INFERENCE_BATCH_CHUNK_SIZE batches at a time and still benefits from the
+        # full semaphore-bounded parallelism within each chunk.
+        try:
+            batch_chunk_size = max(
+                1, int(os.environ.get("INFERENCE_BATCH_CHUNK_SIZE", "200"))
+            )
+        except (TypeError, ValueError):
+            batch_chunk_size = 200
 
-        primary_returned = sum(len(r[0]) for r in primary_results)
+        total_primary = len(batches)
+        all_skipped: List[DocstringRequest] = []
+        primary_returned = 0
+
+        for chunk_start in range(0, total_primary, batch_chunk_size):
+            chunk_end = min(chunk_start + batch_chunk_size, total_primary)
+            chunk = batches[chunk_start:chunk_end]
+            chunk_results = await asyncio.gather(
+                *[
+                    process_batch(b, chunk_start + i, total_primary, "primary")
+                    for i, b in enumerate(chunk)
+                ]
+            )
+            for docs, skipped in chunk_results:
+                all_docstrings["docstrings"].extend(docs)
+                all_skipped.extend(skipped)
+                primary_returned += len(docs)
+            # Release this chunk's batch objects so the GC can reclaim the
+            # DocstringRequest.text strings before the next chunk is loaded.
+            for j in range(chunk_start, chunk_end):
+                batches[j] = None  # type: ignore[call-overload]
+            del chunk, chunk_results
+
+        del batches
         logger.info(
             f"[INFERENCE] Primary pass complete: {total_primary} batches, "
             f"{primary_returned} docstrings returned, {len(all_skipped)} skipped",
@@ -1413,16 +1580,21 @@ class InferenceService:
             )
             retry_batches = self._build_batches(all_skipped, project_id=repo_id)
             total_retry   = len(retry_batches)
-            retry_results = await asyncio.gather(
-                *[
-                    process_batch(b, i, total_retry, f"retry-{attempt + 1}")
-                    for i, b in enumerate(retry_batches)
-                ]
-            )
             newly_skipped: List[DocstringRequest] = []
-            for docs, skipped in retry_results:
-                all_docstrings["docstrings"].extend(docs)
-                newly_skipped.extend(skipped)
+            for r_chunk_start in range(0, total_retry, batch_chunk_size):
+                r_chunk_end = min(r_chunk_start + batch_chunk_size, total_retry)
+                r_chunk = retry_batches[r_chunk_start:r_chunk_end]
+                r_results = await asyncio.gather(
+                    *[
+                        process_batch(b, r_chunk_start + i, total_retry, f"retry-{attempt + 1}")
+                        for i, b in enumerate(r_chunk)
+                    ]
+                )
+                for docs, skipped in r_results:
+                    all_docstrings["docstrings"].extend(docs)
+                    newly_skipped.extend(skipped)
+                del r_chunk, r_results
+            del retry_batches
             recovered = len(all_skipped) - len(newly_skipped)
             logger.info(
                 f"[INFERENCE] Retry attempt {attempt + 1}: recovered {recovered}/"
@@ -1471,7 +1643,7 @@ class InferenceService:
 
         # Update cache stats with storage info
         cache_stats["cache_stored"] = total_cache_stored_count
-        cache_stats["cached_nodes_processed"] = len(cached_nodes)
+        cache_stats["cached_nodes_processed"] = cached_nodes_count
 
         total_inference_time = time.time() - inference_start_time
 
@@ -1510,7 +1682,8 @@ class InferenceService:
             code_snippets=code_snippets
         )
 
-        # Check total token count before sending — use provider-aware context window
+        # Check total token count before sending — last-resort guard against
+        # any batch that somehow escaped the batcher's 2K-token safety margin.
         MAX_CONTEXT_TOKENS = self._get_inference_max_tokens()
         model = INFERENCE_TOKEN_COUNT_MODEL
 
@@ -1518,12 +1691,24 @@ class InferenceService:
         user_tokens = self.num_tokens_from_string(user_content, model)
         total_tokens = system_tokens + user_tokens
 
+        logger.debug(
+            f"[TOKEN_AUDIT] generate_response: "
+            f"batch_size={len(batch)} "
+            f"total_tokens={total_tokens} "
+            f"max={MAX_CONTEXT_TOKENS} "
+            f"headroom={MAX_CONTEXT_TOKENS - total_tokens}",
+            project_id=repo_id,
+        )
+
         if total_tokens > MAX_CONTEXT_TOKENS:
-            # _build_batches should prevent this, but log a warning if it ever occurs.
-            logger.warning(
+            # _build_batches should prevent this, but skip the batch if it ever slips through
+            # to avoid a guaranteed API error (e.g. tokenizer undercounting differences).
+            logger.error(
                 f"Batch exceeds token limit: {total_tokens} > {MAX_CONTEXT_TOKENS}. "
-                f"Batch size: {len(batch)} nodes. Proceeding anyway (over-budget)."
+                f"Batch size: {len(batch)} nodes. Skipping batch to avoid API error.",
+                project_id=repo_id,
             )
+            return DocstringResponse(docstrings=[]), total_tokens
 
         messages = [
             {
@@ -1548,9 +1733,22 @@ class InferenceService:
                 config_type="inference",
             )
         except Exception as e:
-            logger.error(
-                f"Parsing project {repo_id}: Inference request failed. Error: {str(e)}"
-            )
+            err_type = type(e).__name__
+            err_summary = str(e)[:200]
+            if "timeout" in err_summary.lower() or isinstance(e, TimeoutError):
+                logger.error(
+                    f"Parsing project {repo_id}: Inference timed out for batch of "
+                    f"{len(batch)} nodes (all retries exhausted). "
+                    f"Nodes will be retried in the skip-retry pass or receive fallback stubs. "
+                    f"Increase COPILOT_SESSION_TIMEOUT (currently "
+                    f"{os.environ.get('COPILOT_SESSION_TIMEOUT', '900')}s) if this persists. "
+                    f"Error: {err_type}: {err_summary}"
+                )
+            else:
+                logger.error(
+                    f"Parsing project {repo_id}: Inference request failed for batch of "
+                    f"{len(batch)} nodes ({err_type}: {err_summary})"
+                )
             result = DocstringResponse(docstrings=[])
 
         logger.info(f"Parsing project {repo_id}: Inference request completed.")

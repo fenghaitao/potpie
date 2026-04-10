@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shutil
+import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Optional
@@ -52,11 +52,12 @@ from app.modules.utils.logger import setup_logger
 
 try:
     from copilot import CopilotClient, PermissionHandler
+    from copilot.types import SubprocessConfig, SystemMessageReplaceConfig
     from copilot.generated.session_events import SessionEventType
 except ImportError as e:
     raise ImportError(
         "Please install 'github-copilot-sdk' to use CopilotModel: "
-        "uv pip install github-copilot-sdk"
+        "uv pip install 'github-copilot-sdk==0.2.0'"
     ) from e
 
 logger = setup_logger(__name__)
@@ -110,8 +111,11 @@ def _slog_request(
     _slog(sep)
 
 
-# Default timeout for a full turn (seconds)
-_DEFAULT_TIMEOUT = 300.0
+# Default timeout for a full turn (seconds).
+# Inference batches on copilot_cli can legitimately take 300-600 s depending on
+# model load.  The old hard-coded 300 s caused unnecessary timeouts and doubled
+# batch latency through retries.  Override via COPILOT_SESSION_TIMEOUT env var.
+_DEFAULT_TIMEOUT: float = float(os.environ.get("COPILOT_SESSION_TIMEOUT", "900"))
 
 
 class CopilotModel(Model):
@@ -143,7 +147,7 @@ class CopilotModel(Model):
         Args:
             model_name: Copilot model name, e.g. ``'claude-sonnet-4.6'``, ``'gpt-4.1'``.
             cli_path: Absolute path to the copilot CLI binary.
-                If ``None`` the binary is located via PATH using ``shutil.which``.
+                If ``None`` the SDK resolves its own bundled binary automatically.
             working_directory: Optional working directory passed to each Copilot session.
             timeout: Seconds to wait for a complete turn before raising ``TimeoutError``.
             available_tools: Whitelist of Copilot-native tools to enable (``None`` = all).
@@ -151,7 +155,11 @@ class CopilotModel(Model):
         """
         super().__init__()
         self._model_name_str = model_name
-        self.cli_path = cli_path or shutil.which("copilot")
+        # Do NOT fall back to shutil.which("copilot") — that resolves to the
+        # VS Code copilot UI shim which is not compatible with CopilotClient.
+        # When cli_path is None, CopilotClient uses its own bundled binary via
+        # _get_bundled_cli_path() inside the SDK.
+        self.cli_path = cli_path
         self.working_directory = working_directory
         self.timeout = timeout
         self.available_tools = available_tools
@@ -160,12 +168,6 @@ class CopilotModel(Model):
         # Private state — no @dataclass, so we set manually
         self._client: Optional[Any] = None
         self._client_lock = asyncio.Lock()
-
-        if self.cli_path is None:
-            logger.warning(
-                "copilot CLI not found in PATH. "
-                "Requests will fail until cli_path is set or copilot is installed."
-            )
 
     # ------------------------------------------------------------------ #
     # pydantic-ai Model interface                                          #
@@ -183,17 +185,81 @@ class CopilotModel(Model):
     # Lifecycle                                                            #
     # ------------------------------------------------------------------ #
 
+    # Timeout (seconds) for CLI subprocess startup (ping + protocol negotiation).
+    # The default ping/verify calls have timeout=None in the SDK, which can hang
+    # indefinitely if the CLI subprocess is stuck on authentication or network I/O.
+    _STARTUP_TIMEOUT: float = 30.0
+
+    # Maximum attempts and delay (seconds) when the OS returns EAGAIN on fork.
+    _FORK_RETRY_ATTEMPTS: int = 5
+    _FORK_RETRY_DELAY: float = 2.0
+
+    @staticmethod
+    async def _force_stop(client: Any, timeout: float) -> None:
+        """Best-effort cleanup: graceful stop with timeout, then hard process kill.
+
+        Calls ``client.stop()`` with *timeout* seconds.  If that fails or times
+        out we fall back to ``client._process.kill()`` as a last resort to
+        prevent zombie processes.  All exceptions are suppressed — this method
+        is only ever called from error-handling paths where the original
+        exception is about to be re-raised.
+        """
+        try:
+            await asyncio.wait_for(client.stop(), timeout=timeout)
+        except Exception:
+            # stop() failed or timed out — fall back to a hard kill.
+            try:
+                proc = getattr(client, "_process", None)
+                if proc is not None:
+                    proc.kill()
+            except Exception:
+                pass
+
     async def _ensure_client(self) -> None:
         """Start the Copilot CLI process if not already running."""
         async with self._client_lock:
             if self._client is not None:
                 return
-            client_opts: dict[str, Any] = {}
-            if self.cli_path:
-                client_opts["cli_path"] = self.cli_path
-            self._client = CopilotClient(client_opts)
-            await self._client.start()
-            logger.debug("CopilotClient started (cli_path=%s)", self.cli_path)
+            config = SubprocessConfig(cli_path=self.cli_path) if self.cli_path else None
+
+            for attempt in range(1, self._FORK_RETRY_ATTEMPTS + 1):
+                client = CopilotClient(config)
+                try:
+                    await asyncio.wait_for(client.start(), timeout=self._STARTUP_TIMEOUT)
+                except (asyncio.TimeoutError, TimeoutError):
+                    # Stop the client (and its subprocess) if startup timed out.
+                    await self._force_stop(client, timeout=self._STARTUP_TIMEOUT)
+                    raise RuntimeError(
+                        f"Copilot CLI did not initialize within {self._STARTUP_TIMEOUT}s "
+                        f"(the subprocess may be stuck on authentication or a slow network). "
+                        f"cli_path={self.cli_path}"
+                    ) from None
+                except BlockingIOError as exc:
+                    # EAGAIN (errno 11): the OS temporarily ran out of resources to
+                    # fork a new process.  This is transient — wait briefly and retry.
+                    await self._force_stop(client, timeout=self._STARTUP_TIMEOUT)
+                    if attempt < self._FORK_RETRY_ATTEMPTS:
+                        logger.warning(
+                            "CopilotClient fork failed (EAGAIN), retry %d/%d in %.1fs",
+                            attempt,
+                            self._FORK_RETRY_ATTEMPTS,
+                            self._FORK_RETRY_DELAY,
+                        )
+                        await asyncio.sleep(self._FORK_RETRY_DELAY)
+                        continue
+                    raise RuntimeError(
+                        f"Copilot CLI subprocess could not be started after "
+                        f"{self._FORK_RETRY_ATTEMPTS} attempts due to OS resource exhaustion "
+                        f"(EAGAIN). cli_path={self.cli_path}"
+                    ) from exc
+                except Exception:
+                    # For any other startup failure clean up the partially-started client.
+                    await self._force_stop(client, timeout=self._STARTUP_TIMEOUT)
+                    raise
+                # Success
+                self._client = client
+                logger.debug(f"CopilotClient started (cli_path={self.cli_path})")
+                return
 
     async def cleanup(self) -> None:
         """Stop the Copilot CLI process."""
@@ -222,20 +288,23 @@ class CopilotModel(Model):
         await self._ensure_client()
         assert self._client is not None  # ensured above
 
-        config = {
-            "on_permission_request": PermissionHandler.approve_all,
-            "model": self._model_name_str,
-        }
-        if system_prompt:
-            config["system_message"] = system_prompt
-        if self.working_directory:
-            config["working_directory"] = self.working_directory
-        if self.available_tools is not None:
-            config["available_tools"] = self.available_tools
-        if self.excluded_tools is not None:
-            config["excluded_tools"] = self.excluded_tools
+        sys_msg = (
+            SystemMessageReplaceConfig(text=system_prompt) if system_prompt else None
+        )
 
-        return await self._client.create_session(**config)
+        # create_session() makes a JSON-RPC call with no built-in timeout;
+        # wrap it so it cannot hang indefinitely.
+        return await asyncio.wait_for(
+            self._client.create_session(
+                on_permission_request=PermissionHandler.approve_all,
+                model=self._model_name_str,
+                system_message=sys_msg,
+                working_directory=self.working_directory or None,
+                available_tools=self.available_tools,
+                excluded_tools=self.excluded_tools,
+            ),
+            timeout=self._STARTUP_TIMEOUT,
+        )
 
     # ------------------------------------------------------------------ #
     # Message conversion                                                   #
@@ -354,7 +423,7 @@ class CopilotModel(Model):
         event = None
         try:
             event = await session.send_and_wait(
-                {"prompt": user_prompt},
+                user_prompt,
                 timeout=effective_timeout,
             )
         except Exception as e:
@@ -362,7 +431,7 @@ class CopilotModel(Model):
             raise
         finally:
             try:
-                await session.destroy()
+                await session.disconnect()
             except Exception:
                 pass
 
@@ -438,7 +507,7 @@ class CopilotModel(Model):
             accumulated = ""
             _error_logged = False
             try:
-                await session.send({"prompt": user_prompt})
+                await session.send(user_prompt)
 
                 while True:
                     try:
@@ -503,7 +572,7 @@ class CopilotModel(Model):
                     _slog_request("request_stream", self._model_name_str, system_prompt, user_prompt, response_text=accumulated)
                 unsubscribe()
                 try:
-                    await session.destroy()
+                    await session.disconnect()
                 except Exception:
                     pass
 

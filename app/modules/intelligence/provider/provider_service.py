@@ -125,8 +125,13 @@ def identify_provider_from_error(error: Exception) -> str:
     """Identify the provider from an exception"""
     error_str = str(error).lower()
 
+    # Copilot CLI SDK raises TimeoutError("Timeout after Xs waiting for session.idle")
+    # which doesn't mention the provider name - match it by the SDK-specific phrase.
+    if "session.idle" in error_str:
+        return "copilot_cli"
+
     # Try to identify provider from error message
-    for provider in ["github_copilot", "anthropic", "openai", "cohere", "azure"]:
+    for provider in ["github_copilot", "copilot_cli", "anthropic", "openai", "cohere", "azure"]:
         if provider.lower() in error_str.lower():
             return provider
 
@@ -182,11 +187,21 @@ def is_recoverable_error(error: Exception, settings: RetrySettings) -> bool:
 
 def calculate_backoff_time(retry_count: int, settings: RetrySettings, provider: str = "unknown") -> float:
     """Calculate exponential backoff with jitter, with provider-specific adjustments"""
-    # GitHub Copilot needs longer delays due to strict rate limits
-    if provider == "github_copilot":
+    # GitHub Copilot gateway needs longer delays due to strict rate limits.
+    # copilot_cli session.idle timeouts are NOT rate-limit driven; a short
+    # delay (5-10 s) is enough before the new session is spun up — we don't
+    # want to sit idle for 60 s after a timeout when the cause is just a slow
+    # server response.
+    if provider in ("github_copilot",):
         base_delay = max(5.0, settings.base_delay)
         step_increase = max(2.5, settings.step_increase)
         max_delay = max(60.0, settings.max_delay)
+    elif provider == "copilot_cli":
+        # Short, flat backoff: just wait long enough for the CLI to restart
+        # before sending the same request again.
+        base_delay = 5.0
+        step_increase = 1.5
+        max_delay = 30.0
     else:
         base_delay = settings.base_delay
         step_increase = settings.step_increase
@@ -255,6 +270,28 @@ def robust_llm_call(settings: Optional[RetrySettings] = None):
                         raise
 
                     provider = identify_provider_from_error(e)
+
+                    # For copilot_cli session.idle timeouts the session was
+                    # abandoned and will be recreated on retry.  More than 3
+                    # total attempts (2 retries) for this error class is
+                    # pointless — each attempt holds up the event loop for the
+                    # full timeout duration.  Configurable via
+                    # COPILOT_SESSION_TIMEOUT_MAX_RETRIES env var.
+                    if provider == "copilot_cli" and "session.idle" in str(e).lower():
+                        try:
+                            session_max_retries = int(
+                                os.environ.get("COPILOT_SESSION_TIMEOUT_MAX_RETRIES", "2")
+                            )
+                        except (TypeError, ValueError):
+                            session_max_retries = 2
+                        if retries >= session_max_retries:
+                            logger.error(
+                                f"copilot_cli session timeout after {retries + 1} attempt(s). "
+                                f"Giving up to avoid {settings.max_retries - retries} "
+                                f"additional {e!s} waits. "
+                                f"(Set COPILOT_SESSION_TIMEOUT_MAX_RETRIES to allow more.)"
+                            )
+                            raise
 
                     if retries >= settings.max_retries:
                         logger.exception(
@@ -752,6 +789,10 @@ class ProviderService:
         if hasattr(self, "_explicit_api_key") and self._explicit_api_key:
             return self._explicit_api_key
 
+        # copilot_cli uses the local Copilot CLI binary — no API key required.
+        if provider == "copilot_cli":
+            return None
+
         # Check cache first
         if provider in self._api_key_cache:
             cached_key = self._api_key_cache[provider]
@@ -1098,6 +1139,41 @@ class ProviderService:
                     max_tokens=params.get("max_tokens"),
                     **ollama_request_kwargs,
                 )
+            elif config.auth_provider == "copilot_cli":
+                # Use CopilotModel (github-copilot-sdk) instead of litellm.
+                # The litellm GitHub Copilot gateway has a 64K prompt token limit;
+                # the copilot CLI SDK has a much larger context window.
+                from app.modules.intelligence.provider.copilot_model import CopilotModel
+                from pydantic_ai import Agent
+
+                model_name = (
+                    config.model.split("/", 1)[1]
+                    if "/" in config.model
+                    else config.model
+                )
+                copilot_model = CopilotModel(model_name)
+
+                # Flatten messages into (system_prompt, user_prompt)
+                system_prompt_text: str | None = None
+                user_parts: list[str] = []
+                for msg in messages:
+                    role = msg.get("role", "")
+                    content = msg.get("content") or ""
+                    if role == "system":
+                        system_prompt_text = content
+                    else:
+                        prefix = f"[{role}]: " if role != "user" else ""
+                        user_parts.append(f"{prefix}{content}")
+                user_prompt = "\n".join(user_parts)
+
+                async with copilot_model:
+                    agent = Agent(
+                        model=copilot_model,
+                        system_prompt=system_prompt_text or "You are a helpful assistant.",
+                        output_type=output_schema,
+                    )
+                    result = await agent.run(user_prompt)
+                return result.output
             else:
                 client = instructor.from_litellm(acompletion, mode=instructor.Mode.JSON)
                 response = await client.chat.completions.create(
