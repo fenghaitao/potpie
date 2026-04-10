@@ -200,10 +200,7 @@ jobs:
             echo "All backend services are healthy — skipping start."
           else
             echo "One or more services are unhealthy. Running singularity/start.sh ..."
-            bash singularity/start.sh || {
-              _start_exit=$?
-              echo "WARNING: singularity/start.sh exited with code ${_start_exit} — services may still be starting; continuing."
-            }
+            bash singularity/start.sh
           fi
 
       - name: Run scip_dml integration test
@@ -227,6 +224,21 @@ jobs:
             echo "ERROR: Could not retrieve session info from Discovery Server. Backend may not have started correctly."
             exit 1
           fi
+
+          # Verify API is responding before spawning the heavy pytest process.
+          # potpie_cli.py has a retry loop, but a clear failure here gives much
+          # better diagnostics than a cryptic "api unhealthy" mid-test.
+          echo "Verifying API health before test..."
+          for _i in $(seq 1 15); do
+            curl -sf "http://127.0.0.1:${API_PORT}/health" >/dev/null 2>&1 && break
+            echo "  API not ready yet (attempt ${_i}/15) — waiting 4s..."
+            sleep 4
+          done
+          curl -sf "http://127.0.0.1:${API_PORT}/health" || {
+            echo "ERROR: API at port ${API_PORT} is not healthy after 60s. Cannot run integration tests."
+            exit 1
+          }
+          echo "API is healthy."
 
           uv run pytest tests/integration-tests/scip_dml/test_scip_dml.py \
             -v -s \
@@ -259,6 +271,19 @@ jobs:
             echo "ERROR: Could not retrieve session info from Discovery Server. Backend may not have started correctly."
             exit 1
           fi
+
+          # Verify API is responding before spawning the heavy pytest process.
+          echo "Verifying API health before test..."
+          for _i in $(seq 1 15); do
+            curl -sf "http://127.0.0.1:${API_PORT}/health" >/dev/null 2>&1 && break
+            echo "  API not ready yet (attempt ${_i}/15) — waiting 4s..."
+            sleep 4
+          done
+          curl -sf "http://127.0.0.1:${API_PORT}/health" || {
+            echo "ERROR: API at port ${API_PORT} is not healthy after 60s. Cannot run integration tests."
+            exit 1
+          }
+          echo "API is healthy."
 
           uv run pytest tests/integration-tests/test_deepwiki_open_wiki.py \
             -v -s \

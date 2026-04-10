@@ -186,6 +186,29 @@ if DISCOVERY_PORT=$(_discovery_running "$DISCOVERY_FILE"); then
     echo "Discovery Server already running on port ${DISCOVERY_PORT}."
 else
     echo "Starting Discovery Server..."
+
+    # Kill any stale PID recorded in the existing discovery file.
+    # This handles the case where the Python server died but its 'uv run'
+    # wrapper process (or a direct python process) is still alive — causing the
+    # next _discovery_running() call to succeed on kill-0 but fail on curl,
+    # which would start a second orphaned discovery process.
+    #
+    # IMPORTANT: check /proc/<pid>/cmdline before killing to avoid hitting a
+    # recycled PID that now belongs to an unrelated OS process (PIDs wrap around
+    # quickly on a busy self-hosted CI runner).
+    if [ -f "$DISCOVERY_FILE" ]; then
+        _stale_pid=$(python3 -c "import json; print(json.load(open('$DISCOVERY_FILE')).get('pid',''))" 2>/dev/null || true)
+        if [ -n "$_stale_pid" ] && kill -0 "$_stale_pid" 2>/dev/null; then
+            _cmdline=$(tr '\0' ' ' < "/proc/${_stale_pid}/cmdline" 2>/dev/null || true)
+            if echo "$_cmdline" | grep -q "potpie.discovery"; then
+                kill "$_stale_pid" 2>/dev/null || true
+                echo "Killed stale discovery process PID ${_stale_pid}."
+            else
+                echo "PID ${_stale_pid} is alive but is not a potpie.discovery process (cmdline: ${_cmdline:0:80}) — skipping kill."
+            fi
+        fi
+    fi
+
     rm -f "$DISCOVERY_TMP"
     NEO4J_DATA_PATH="${PWD}/singularity/potpie-data/neo4j/data"
     DISCOVERY_LOG="${SESSION_DIR}/${SESSION_KEY}.discovery.log"
@@ -197,8 +220,10 @@ else
     DISCO_PID=$!
 
     # Wait for the port file (written before uvicorn binds). Allow extra time for cold
-    # `uv run` / heavy imports on NFS or first sync.
-    DISCOVERY_STARTUP_WAIT_SEC="${DISCOVERY_STARTUP_WAIT_SEC:-60}"
+    # `uv run` / heavy imports on NFS or first sync.  Default raised to 300s because
+    # on an NFS-backed runner the Python import chain (FastAPI, uvicorn, etc.) can
+    # easily exceed the old 60s default.
+    DISCOVERY_STARTUP_WAIT_SEC="${DISCOVERY_STARTUP_WAIT_SEC:-300}"
     _disco_deadline=$((DISCOVERY_STARTUP_WAIT_SEC * 2))
     for _i in $(seq 1 "$_disco_deadline"); do
         [ -f "$DISCOVERY_TMP" ] && break
@@ -403,9 +428,13 @@ if [ ! -d ".venv" ]; then
     uv venv --python 3.13
 fi
 
-# Synchronize and create the managed virtual environment if needed
+# Synchronize and create the managed virtual environment if needed.
+# --all-groups ensures both the 'dev' (pytest, linters) and 'cli' (click, rich,
+# pyyaml) dependency groups are present after this single reconcile step.
+# Without --all-groups a later 'uv sync --group cli' would prune 'dev' packages,
+# breaking pytest for integration-test steps that follow in CI.
 echo "Syncing Python environment with uv..."
-if ! uv sync; then
+if ! uv sync --all-groups; then
   echo "Error: Failed to synchronize Python dependencies"
   exit 1
 fi
@@ -427,10 +456,6 @@ if ! "$_venv_py" -c "from cryptography.hazmat.bindings import _rust" 2>/dev/null
     exit 1
   fi
 fi
-
-# Install CLI dependencies (click, rich, pyyaml)
-echo "Installing CLI dependencies..."
-uv pip install --group cli
 
 # Install gVisor (optional, for command isolation)
 echo "Installing gVisor (optional, for command isolation)..."
@@ -504,7 +529,11 @@ curl -sf -X POST "http://127.0.0.1:${DISCOVERY_PORT}/session/${SESSION_KEY}/regi
 # Only then do we print "Potpie is running!" and exit with 0, so the VS Code
 # extension's runScript promise resolves and the tree switches to 'ready'.
 echo "Waiting for API to be healthy..."
-API_WAIT_MAX=120
+# On a cold start the gunicorn worker runs startup_event() which seeds the
+# system-prompt DB table for every agent (~15 agents × DB write).  This can
+# take 3-4 minutes on a fresh Postgres instance on NFS.  Allow up to 5 minutes
+# so CI doesn't silently skip this check and run tests against a dead API.
+API_WAIT_MAX=${API_WAIT_MAX:-300}
 API_WAITED=0
 until curl -sf http://localhost:${API_PORT}/health >/dev/null 2>&1; do
   sleep 2

@@ -146,8 +146,21 @@ def _apply_session_ports() -> None:
         unhealthy.append("redis")
     if not _port_open(ports.get("neo4j_bolt", 0)):
         unhealthy.append("neo4j")
-    if api_port and not _http_get(f"http://127.0.0.1:{api_port}/health", timeout=10):
-        unhealthy.append("api")
+    if api_port:
+        # Retry the API health check to tolerate transient slowness (e.g.
+        # gunicorn worker restart, slow lifespan startup, or a git subprocess
+        # still running in the /health handler on the first request).
+        # 5 attempts × (10 s timeout + 3 s sleep) = up to ~65 s total budget.
+        import time as _time
+        _api_ok = False
+        for _attempt in range(5):
+            if _http_get(f"http://127.0.0.1:{api_port}/health", timeout=10):
+                _api_ok = True
+                break
+            if _attempt < 4:
+                _time.sleep(3)
+        if not _api_ok:
+            unhealthy.append("api")
 
     if unhealthy:
         print(
