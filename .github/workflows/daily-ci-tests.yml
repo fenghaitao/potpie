@@ -221,3 +221,9 @@ jobs:
             --tb=short \
             --junitxml=test-results/junit-int.xml
 
+      - name: Clean up potpie-data
+        if: always()
+        run: |
+          make stop-force 2>/dev/null || true
+          rm -rf singularity/potpie-data
+
