@@ -148,7 +148,9 @@ print(', '.join(hosts))
         echo "  removed cross-machine discovery file: $_cdf"
     done
     find singularity/potpie-data/neo4j/data -name "store_lock" -delete 2>/dev/null || true
-    echo "  neo4j store_lock(s) cleared."
+    find singularity/potpie-data/neo4j/data -name "database_lock" -delete 2>/dev/null || true
+    find singularity/potpie-data/neo4j/data -name "write.lock" -delete 2>/dev/null || true
+    echo "  neo4j lock file(s) cleared."
 fi
 
 # Probe whether a TCP port is accepting connections on localhost.
@@ -351,7 +353,12 @@ _disco_cleanup() {
 }
 _disco_cleanup
 bash singularity/down.sh 2>/dev/null || true
+# Remove all stale neo4j lock files (store_lock, per-db database_lock, Lucene write.lock).
+# Must use separate find calls or grouped parens because -o without parens doesn't apply
+# -delete to all conditions.
 find singularity/potpie-data/neo4j/data -name "store_lock" -delete 2>/dev/null || true
+find singularity/potpie-data/neo4j/data -name "database_lock" -delete 2>/dev/null || true
+find singularity/potpie-data/neo4j/data -name "write.lock" -delete 2>/dev/null || true
 
 # Export port numbers so up.sh and the container env scripts pick them up.
 export POSTGRES_PORT REDIS_PORT SNG_NEO4J_BOLT_PORT SNG_NEO4J_HTTP_PORT API_PORT

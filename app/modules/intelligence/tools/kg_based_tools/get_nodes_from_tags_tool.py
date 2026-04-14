@@ -91,6 +91,7 @@ class GetNodesFromTags:
         query = f"""MATCH (n:NODE)
         WHERE ({tag_conditions}) AND n.repoId = '{project_id}'
         RETURN n.file_path AS file_path, COALESCE(n.docstring, substring(n.text, 0, 500)) AS docstring, n.text AS text, n.node_id AS node_id, n.name AS name
+        LIMIT 20
         """
         nodes = []
         # Properly manage the DB generator to ensure cleanup

@@ -183,14 +183,23 @@ class LocalProvider(ICodeProvider):
             if not actual_ref:
                 actual_ref = repo.active_branch.name
 
+            # Normalize file_path: git show requires a repo-relative path.
+            # Strip the repo root prefix if an absolute path was passed in.
+            relative_path = file_path
+            if os.path.isabs(file_path):
+                try:
+                    relative_path = os.path.relpath(file_path, expanded_path)
+                except ValueError:
+                    pass  # Different drives on Windows — leave as-is
+
             # Use git show to read file without checking out
             # This avoids modifying working directory state
             try:
-                file_content = repo.git.show(f"{actual_ref}:{file_path}")
+                file_content = repo.git.show(f"{actual_ref}:{relative_path}")
             except GitCommandError as e:
                 if "does not exist" in str(e) or "path not in" in str(e):
                     raise FileNotFoundError(
-                        f"File not found: {file_path} at ref {actual_ref}"
+                        f"File not found: {relative_path} at ref {actual_ref}"
                     ) from e
                 elif "unknown revision" in str(e):
                     raise ValueError(f"Invalid ref: {actual_ref}") from e

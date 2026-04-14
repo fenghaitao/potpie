@@ -321,6 +321,7 @@ def _run_workflow(potpie_cli_runner, simics_project_dir: Path) -> None:
     uri      = os.environ.get("NEO4J_URI",      "bolt://localhost:7687")
     user     = os.environ.get("NEO4J_USERNAME",  "neo4j")
     password = os.environ.get("NEO4J_PASSWORD",  "")
+    print(f"[{_ts()}] Step 3: Checking {len(nodes_to_check)} nodes and {len(edges_to_check)} edges in Neo4j (uri={uri}, project_id={project_id})")
     checker  = Neo4jChecker(uri, user, password, project_id)
 
     try:
@@ -346,11 +347,13 @@ def _run_workflow(potpie_cli_runner, simics_project_dir: Path) -> None:
         # Step 4: Verify register count via pydantic-deep nl-query
         # ------------------------------------------------------------------
         print(f"[{_ts()}] Step 4: Verifying register count via pydantic-deep nl-query")
-        nl_query = f"use nl-query to get how many registers in project {project_id}"
+        nl_query = f"use nl_query tool to get how many registers in graph"
         deep_timeout_seconds = 120
+        deep_cmd = [str(_ROOT / ".venv/bin/pydantic-deep"), "--logfire", "run", nl_query, "--project-id", project_id, "-f", "json", "--lean"]
+        print(f'[{_ts()}] Running command: {str(_ROOT / ".venv/bin/pydantic-deep")} --logfire run "{nl_query}" --project-id {project_id} -f json --lean')
         try:
             deep_result = subprocess.run(
-                [str(_ROOT / ".venv/bin/pydantic-deep"), "run", nl_query, "-f", "json"],
+                deep_cmd,
                 capture_output=True,
                 text=True,
                 cwd=str(_ROOT),

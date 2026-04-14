@@ -1,4 +1,5 @@
 # Subdirectories to exclude from code indexing
+pydantic-deepagents/
 singularity/
 potpie-ui/
 vscode-ext/

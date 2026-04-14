@@ -150,6 +150,8 @@ def prepare_compile_info(compile_info_path: Path, platform_path: Path) -> None:
     else:
         print("Generating dml_compile_commands.json...")
         cmake_bin = "/usr/intel/pkgs/cmake/3.31.5/bin/cmake"
+        import shutil as _shutil
+        cmake_bin = _shutil.which("cmake") or cmake_bin
         with changing_folder(platform_path):
             result = subprocess.run(
                 [

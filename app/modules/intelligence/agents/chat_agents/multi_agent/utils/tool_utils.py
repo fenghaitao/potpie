@@ -68,15 +68,26 @@ def _repair_truncated_tool_args_json(raw: str) -> dict | None:
 
 
 def handle_exception(tool_func):
-    @functools.wraps(tool_func)
-    def wrapper(*args, **kwargs):
-        try:
-            return tool_func(*args, **kwargs)
-        except Exception as e:
-            logger.error(f"Exception in tool function: {e}")
-            return "An internal error occurred. Please try again later."
+    import asyncio as _asyncio
 
-    return wrapper
+    if _asyncio.iscoroutinefunction(tool_func):
+        @functools.wraps(tool_func)
+        async def async_wrapper(*args, **kwargs):
+            try:
+                return await tool_func(*args, **kwargs)
+            except Exception as e:
+                logger.error(f"Exception in tool function: {e}")
+                return "An internal error occurred. Please try again later."
+        return async_wrapper
+    else:
+        @functools.wraps(tool_func)
+        def wrapper(*args, **kwargs):
+            try:
+                return tool_func(*args, **kwargs)
+            except Exception as e:
+                logger.error(f"Exception in tool function: {e}")
+                return "An internal error occurred. Please try again later."
+        return wrapper
 
 
 def create_tool_call_response(event: FunctionToolCallEvent) -> ToolCallResponse:
@@ -254,14 +265,28 @@ def _adapt_func_for_from_schema(tool: Any) -> Any:
        validate kwargs via the args_schema and call func(**model.model_dump()). This
        ensures required fields are validated (clear errors instead of "missing N
        required positional arguments") when the model sends empty or malformed args.
+
+    For async-only StructuredTools (tool.func is None), falls back to tool.coroutine
+    so that pydantic-ai's async tool dispatch works correctly.  Wrappers are made
+    async when effective_func is a coroutine so the caller can properly await them.
     """
+    import asyncio as _asyncio
+
+    # Prefer async coroutine (works in pydantic-ai's async event loop); fall back to sync func.
+    # The sync func on many potpie tools internally calls asyncio.run() which would fail
+    # when invoked from within a running event loop.
+    effective_func = getattr(tool, "coroutine", None) or tool.func
+    is_async = _asyncio.iscoroutinefunction(effective_func)
+
     raw_schema = getattr(tool, "args_schema", None)
     if not (isinstance(raw_schema, type) and issubclass(raw_schema, BaseModel)):
-        return tool.func
+        return effective_func
+    if effective_func is None:
+        return None
     try:
-        sig = inspect.signature(tool.func)
+        sig = inspect.signature(effective_func)
     except (TypeError, ValueError):
-        return tool.func
+        return effective_func
     params = [p for p in sig.parameters.values() if p.name != "self"]
     if len(params) == 1:
         param = params[0]
@@ -273,22 +298,31 @@ def _adapt_func_for_from_schema(tool: Any) -> Any:
         ):
             model_cls = annotation
 
-            def single_arg_wrapper(**kwargs: Any) -> Any:
-                return tool.func(model_cls(**kwargs))
-
-            return single_arg_wrapper
+            if is_async:
+                async def single_arg_wrapper_async(**kwargs: Any) -> Any:
+                    return await effective_func(model_cls(**kwargs))
+                return single_arg_wrapper_async
+            else:
+                def single_arg_wrapper(**kwargs: Any) -> Any:
+                    return effective_func(model_cls(**kwargs))
+                return single_arg_wrapper
     if len(params) >= 2:
         # Multiple params (e.g. project_id, paths, with_line_numbers): validate
         # kwargs with args_schema and call func(**validated) so missing/empty
         # args produce a clear ValidationError instead of "missing N required positional arguments".
         model_cls = raw_schema
 
-        def multi_arg_wrapper(**kwargs: Any) -> Any:
-            validated = model_cls(**kwargs)
-            return tool.func(**validated.model_dump())
-
-        return multi_arg_wrapper
-    return tool.func
+        if is_async:
+            async def multi_arg_wrapper_async(**kwargs: Any) -> Any:
+                validated = model_cls(**kwargs)
+                return await effective_func(**validated.model_dump())
+            return multi_arg_wrapper_async
+        else:
+            def multi_arg_wrapper(**kwargs: Any) -> Any:
+                validated = model_cls(**kwargs)
+                return effective_func(**validated.model_dump())
+            return multi_arg_wrapper
+    return effective_func
 
 
 def wrap_structured_tools(tools: Sequence[Any]) -> List[Tool]:
