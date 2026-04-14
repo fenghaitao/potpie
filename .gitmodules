@@ -13,3 +13,6 @@
 	path = dml-language-server
 	url = https://github.com/intel/dml-language-server.git
 	branch = scip-backend
+[submodule "scip-python"]
+	path = scip-python
+	url = https://github.com/intel-sandbox/scip-python.git

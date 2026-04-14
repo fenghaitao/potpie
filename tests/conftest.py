@@ -198,6 +198,66 @@ def potpie_cli_runner():
 
     return run_cli
 
+def _simple_run(cmd, cwd=None, timeout=120, stderr_as_error=True):
+    """Helper to run a subprocess command with a timeout."""
+    import subprocess
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=cwd,
+    )
+
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        stdout, stderr = proc.communicate()
+        raise subprocess.TimeoutExpired(
+                cmd, timeout, output=stdout, stderr=stderr)
+
+    if proc.returncode != 0 or (stderr and stderr_as_error):
+        raise subprocess.CalledProcessError(
+            proc.returncode, cmd, stdout, stderr
+        )
+
+    return stdout.strip(), stderr.strip()
+
+@pytest.fixture(scope="session")
+def sparse_checkout():
+    """Factory fixture: call sparse_checkout()(url, paths, ...) in tests.
+
+    Returns a callable with signature:
+        (url, paths, branch=None, target=None, timeout=100) -> list[str]
+
+    ``paths`` is a list of repo-relative directories/files to check out.
+    Returns a list of absolute paths to the checked-out entries.
+    """
+    def _do(url, paths, branch=None, target=None, timeout=100):
+        git_cmds = ["git", "clone", "--filter=blob:none", "--no-checkout", "--depth=1", url]
+        if branch:
+            git_cmds += ["--branch", branch]
+        if target:
+            git_cmds += [target]
+
+        out, err = _simple_run(git_cmds, timeout=timeout, stderr_as_error=False)
+        if not target:
+            first_line = err.splitlines()[0]
+            import re
+            m = re.match(r"Cloning into '(.+)'...", first_line)
+            assert m, f"Unexpected git clone output: {first_line}"
+            target = m.group(1)
+        _simple_run(["git", "sparse-checkout", "set"] + paths, cwd=target, timeout=timeout)
+        _simple_run(["git", "checkout"], cwd=target, timeout=timeout)
+
+        result = [f"{target}/{p}" for p in paths]
+        for p in result:
+            assert os.path.exists(p), f"sparse-checkout did not produce expected path: {p}"
+        return result
+
+    return _do
+
 @pytest_asyncio.fixture(scope="function")
 async def async_db_session() -> AsyncSession:
     """Provides an async SQLAlchemy session for tests."""

@@ -38,6 +38,8 @@ lightrag_storage/
 
 # testing
 /coverage
+/tests/integration-tests/scip_dml/simics-project/
+!/tests/integration-tests/scip_dml/simics-project/modules/
 
 # next.js
 /.next/
@@ -92,3 +94,6 @@ specs/
 
 # Python egg/build artifacts
 *.egg-info/
+
+# scip-python
+.node_local/

@@ -56,8 +56,8 @@ _PROJECT_SETUP = (
 
 # Each item: (node_type: str, node_name: str)
 nodes_to_check: List[Tuple[str, str]] = [
-    ("FILE",     "wdt.dml"),
-    ("FILE",     "wdt-registers.dml"),
+    ("FILE",     "modules/wdt/wdt.dml"),
+    ("FILE",     "modules/wdt/wdt-registers.dml"),
     ("DEVICE",   "wdt"),
     ("BANK",     "wdt.WatchdogRegisters"),
     ("REGISTER", "wdt.WatchdogRegisters.WDOGLOAD"),
@@ -80,8 +80,8 @@ nodes_to_check: List[Tuple[str, str]] = [
 
 # Each item: (src_type, src_name, edge_type, tgt_type, tgt_name)
 edges_to_check: List[Tuple[str, str, str, str, str]] = [
-    ("FILE",     "wdt.dml",                        "IMPORTS",    "FILE",      "wdt-registers.dml"),
-    ("FILE",     "wdt.dml",                        "CONTAINS",   "DEVICE",    "wdt"),
+    ("FILE",     "modules/wdt/wdt.dml",            "IMPORTS",    "FILE",      "modules/wdt/wdt-registers.dml"),
+    ("FILE",     "modules/wdt/wdt.dml",            "CONTAINS",   "DEVICE",    "wdt"),
     ("DEVICE",   "wdt",                            "CONTAINS",   "BANK",      "wdt.WatchdogRegisters"),
     ("DEVICE",   "wdt",                            "CONTAINS",   "PORT",      "wdt.wrst_n"),
     ("DEVICE",   "wdt",                            "CONTAINS",   "EVENT",     "wdt.timeout_event"),

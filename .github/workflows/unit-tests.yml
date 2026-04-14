@@ -252,6 +252,13 @@ jobs:
             --tb=short \
             --junitxml=test-results/junit-int-scip-dml.xml
 
+      - name: Run scip-python tests
+        run: |
+          uv run pytest tests/integration-tests/scip-python/test_scip_python.py \
+            -v -s \
+            --tb=short \
+            --junitxml=test-results/junit-int-scip-python.xml
+
       - name: Run integration tests
         # Ideally we should run all tests under integration tests folder,
         # currently only run the below test.

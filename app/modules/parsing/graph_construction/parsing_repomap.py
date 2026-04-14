@@ -921,7 +921,7 @@ class RepoMap:
                 # pydevd.py as an argument before the real args.
                 # Invoking via `node <abs-path>` avoids the match because the
                 # executable seen by debugpy is "node", not "*python*".
-                scip_python_bin = shutil.which("scip-python") or "scip-python"
+                scip_python_bin = os.getenv("SCIP_PYTHON_BIN", shutil.which("scip-python") or "scip-python")
                 node_bin = shutil.which("node") or "node"
                 logger.debug(
                     f"Resolved scip-python: {scip_python_bin}, node: {node_bin}"
@@ -1254,7 +1254,7 @@ class RepoMap:
                             text=file_text,
                             line=0,
                             end_line=0,
-                            name=file_rel_path.split("/")[-1],
+                            name=file_node_name,
                         )
 
                     current_class = None

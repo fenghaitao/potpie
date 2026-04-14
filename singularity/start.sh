@@ -47,16 +47,6 @@ else
     nvm install node
     nvm use node
     echo "[prereq] node active: $(node --version), npm: $(npm --version)"
-
-    # ── scip-python ──────────────────────────────────────────────────────────
-    # Node.js CLI for SCIP-indexing Python source files.
-    if ! command -v scip-python &>/dev/null; then
-        echo "[prereq] scip-python not found — installing @sourcegraph/scip-python via npm ..."
-        npm install -g @sourcegraph/scip-python
-        echo "[prereq] scip-python installed: $(scip-python --version 2>&1 | head -1)"
-    else
-        echo "[prereq] scip-python already available: $(scip-python --version 2>&1 | head -1)"
-    fi
 fi
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -66,6 +56,9 @@ fi
 [ -f potpie-ui/.env ] || cp potpie-ui/.env.template potpie-ui/.env
 
 source .env
+
+# Setup local scip-python
+source scripts/setup-scip-python.sh
 
 # Set up Service Account Credentials
 export GOOGLE_APPLICATION_CREDENTIALS="./service-account.json"

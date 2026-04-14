@@ -20,6 +20,7 @@ if not _scip_pb2_path.exists():
 import scip_pb2  # noqa: E402
 
 ROLE_DEFINITION = scip_pb2.SymbolRole.Value("Definition")
+ROLE_IMPORT = scip_pb2.SymbolRole.Value("Import")
 
 @dataclass
 class SymbolLocation:
@@ -190,8 +191,9 @@ def build_document_records(index: scip_pb2.Index, debug: bool = False) -> Dict[s
                                         line=start_line,
                                         end_line=end_line
                                     ))
-                                if seen_symbols[ext][2] != doc.relative_path:
-                                    pending_imports[doc.relative_path].add(seen_symbols[ext][2])
+            elif occ.symbol_roles & ROLE_IMPORT:
+                if ident in seen_symbols:
+                    pending_imports[doc.relative_path].add(seen_symbols[ident][2])
             else:
                 last_def = record.definitions[-1] if record.definitions else None
                 if loc_type == "function" and last_def and last_def.kind == "function":
@@ -203,8 +205,6 @@ def build_document_records(index: scip_pb2.Index, debug: bool = False) -> Dict[s
                             line=start_line,
                             end_line=end_line
                         ))
-                    if ident in seen_symbols and seen_symbols[ident][2] != doc.relative_path:
-                        pending_imports[doc.relative_path].add(seen_symbols[ident][2])
         records[doc.relative_path] = record
 
     for rpath, imports in pending_imports.items():
