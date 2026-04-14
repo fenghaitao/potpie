@@ -87,23 +87,6 @@ jobs:
           cp .env.template .env
 
 
-      - name: Run unit tests
-        # Run only the unit-tests/ folder.
-        # -m "not integration" ensures tests marked @pytest.mark.integration are skipped
-        # (those require live Copilot CLI / DB / Redis credentials).
-        run: |
-          mkdir -p test-results
-          uv run pytest unit-tests/ \
-            -m "not integration" \
-            -v \
-            --tb=short \
-            --junitxml=test-results/junit.xml
-        env:
-          # Provide dummy values for any env-var that might be imported at
-          # module-level but is NOT needed by the mocked unit tests.
-          PYTHONDONTWRITEBYTECODE: "1"
-          ENABLE_MULTI_AGENT: "false"
-
       - name: Run pydantic-deepagents tests
         run: |
           make test-pydantic-deep
@@ -111,34 +94,20 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
           UV_LINK_MODE: copy
 
-      - name: Run wiki-evaluator skill unit tests
+      - name: Run tests/unit-tests
         # Runs the skill's own test suite in isolation (no DB / Redis needed).
         # Uses --noconftest to skip the root conftest.py that requires live services.
         run: |
-          uv run pytest tests/unit-tests/wiki-evaluator/ \
+          uv run pytest tests/unit-tests \
             -m "not integration" \
             -v \
             --tb=short \
             --noconftest \
-            --junitxml=test-results/junit-wiki-evaluator.xml
+            --junitxml=test-results/junit-tests.xml
         env:
           PYTHONDONTWRITEBYTECODE: "1"
           ENABLE_MULTI_AGENT: "false"
 
-      - name: Run qna-evaluator skill unit tests
-        # Runs the skill's own test suite in isolation (no DB / Redis needed).
-        # Uses --confcutdir to skip the root conftest.py that requires live services,
-        # while still loading the local conftest.py in tests/unit-tests/qna-evaluator/.
-        run: |
-          uv run pytest tests/unit-tests/qna-evaluator/ \
-            -m "not integration" \
-            -v \
-            --tb=short \
-            --confcutdir=tests/unit-tests/qna-evaluator \
-            --junitxml=test-results/junit-qna-evaluator.xml
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-          ENABLE_MULTI_AGENT: "false"
 
       - name: Ensure backend services are healthy
         # Check Discovery Server, Postgres, Redis, Neo4j, and API.

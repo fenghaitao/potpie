@@ -692,7 +692,7 @@ class TestWikiEvaluator:
 
         ev = WikiEvaluator(model="test-model")
 
-        result = asyncio.get_event_loop().run_until_complete(
+        result = asyncio.run(
             ev._evaluate_async(
                 wiki_content=SAMPLE_WIKI,
                 graph_rubrics={"categories": []},
