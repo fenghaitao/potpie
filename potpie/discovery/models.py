@@ -23,6 +23,8 @@ class PortAllocation(BaseModel):
     neo4j_bolt: int = Field(..., description="Neo4j Bolt protocol port")
     neo4j_http: int = Field(..., description="Neo4j HTTP browser port")
     api: int = Field(..., description="FastAPI / Gunicorn port")
+    phoenix: int = Field(..., description="Arize Phoenix tracing server port")
+    phoenix_grpc: int = Field(..., description="Arize Phoenix gRPC/OTLP collector port")
 
 
 class ServiceEndpoints(BaseModel):
@@ -33,6 +35,8 @@ class ServiceEndpoints(BaseModel):
     neo4j_bolt: str
     neo4j_http: str
     api: str
+    phoenix: str
+    phoenix_grpc: str
 
 
 # ── Full session descriptor ───────────────────────────────────────────────────
@@ -72,6 +76,8 @@ class CreateSessionRequest(BaseModel):
     preferred_neo4j_bolt_port: int = 7687
     preferred_neo4j_http_port: int = 7474
     preferred_api_port: int = 8001
+    preferred_phoenix_port: int = 6006
+    preferred_phoenix_grpc_port: int = 4317
 
 
 class CreateSessionResponse(BaseModel):

@@ -171,17 +171,15 @@ class SessionManager:
                     )
                     self._terminate_session_locked(existing)
 
-            # Allocate 5 ports atomically.
-            ports_list = self._allocator.allocate_batch(5)
-            pg_port, redis_port, bolt_port, http_port, api_port = ports_list
+            # Allocate 7 ports atomically.
+            ports_list = self._allocator.allocate_batch(7)
+            pg_port, redis_port, bolt_port, http_port, api_port, phoenix_port, phoenix_grpc_port = ports_list
 
-            # Honour caller preferences by swapping with allocated ports when
-            # the preferred port happens to be free.  This keeps default ports
-            # (5432, 6379, …) where possible, improving readability.
-            pg_port, redis_port, bolt_port, http_port, api_port = (
+            # Apply caller port preferences (no-op stub — see _prefer docstring).
+            pg_port, redis_port, bolt_port, http_port, api_port, phoenix_port, phoenix_grpc_port = (
                 self._prefer(
                     preferred_ports or {},
-                    pg_port, redis_port, bolt_port, http_port, api_port,
+                    pg_port, redis_port, bolt_port, http_port, api_port, phoenix_port, phoenix_grpc_port,
                 )
             )
 
@@ -191,6 +189,8 @@ class SessionManager:
                 neo4j_bolt=bolt_port,
                 neo4j_http=http_port,
                 api=api_port,
+                phoenix=phoenix_port,
+                phoenix_grpc=phoenix_grpc_port,
             )
             services = ServiceEndpoints(
                 postgres=f"localhost:{pg_port}",
@@ -198,6 +198,8 @@ class SessionManager:
                 neo4j_bolt=f"localhost:{bolt_port}",
                 neo4j_http=f"localhost:{http_port}",
                 api=f"localhost:{api_port}",
+                phoenix=f"localhost:{phoenix_port}",
+                phoenix_grpc=f"localhost:{phoenix_grpc_port}",
             )
             postgres_server = (
                 f"postgresql://postgres:{postgres_password}@localhost:{pg_port}"
@@ -219,8 +221,8 @@ class SessionManager:
             )
             self._sessions[session_id] = session
             logger.info(
-                "Created session %s — postgres:%d redis:%d neo4j_bolt:%d api:%d",
-                session_id, pg_port, redis_port, bolt_port, api_port,
+                "Created session %s — postgres:%d redis:%d neo4j_bolt:%d api:%d phoenix:%d phoenix_grpc:%d",
+                session_id, pg_port, redis_port, bolt_port, api_port, phoenix_port, phoenix_grpc_port,
             )
             return session
 
@@ -297,6 +299,8 @@ class SessionManager:
             session.ports.neo4j_bolt,
             session.ports.neo4j_http,
             session.ports.api,
+            session.ports.phoenix,
+            session.ports.phoenix_grpc,
         ]
         self._allocator.release_batch(port_list)
 
@@ -338,19 +342,14 @@ class SessionManager:
     @staticmethod
     def _prefer(
         prefs: Dict[str, int],
-        pg: int, redis: int, bolt: int, http: int, api: int,
+        pg: int, redis: int, bolt: int, http: int, api: int, phoenix: int, phoenix_grpc: int,
     ) -> tuple:
-        """
-        When a caller specifies preferred ports, try to use them.
+        """Return the allocated ports unchanged.
 
-        The Discovery Server has already allocated real free ports via OS
-        bind(). This method simply reorders the allocated list to match
-        preferences where the preferred port == one of the allocated ports.
-        The effect is cosmetic (nice default port numbers) when the preferred
-        ports happen to be free.
+        Port-preference swapping (using caller-supplied ``prefs`` to keep well-known
+        default ports like 5432/6379 where possible) is reserved for a future
+        implementation.  The parameter is accepted so the call-site signature is
+        stable when that logic is added.
         """
-        # Preferred ports are just hints — we never override already-allocated
-        # ports with unverified ones.  Return as-is (the OS-allocated ports are
-        # already correct and conflict-free).
-        _ = prefs  # reserved for future use
-        return pg, redis, bolt, http, api
+        _ = prefs
+        return pg, redis, bolt, http, api, phoenix, phoenix_grpc

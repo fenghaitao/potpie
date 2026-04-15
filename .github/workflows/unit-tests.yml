@@ -90,6 +90,9 @@ jobs:
 
           cp .env.template .env
 
+          # Create test-results directory so --junitxml never fails on a clean workspace.
+          mkdir -p test-results
+
 
       - name: Run pydantic-deepagents tests
         run: |
@@ -119,7 +122,7 @@ jobs:
             --password-stdin docker://docker.io 2>/dev/null || true
 
       - name: Ensure backend services are healthy
-        # Check Discovery Server, Postgres, Redis, Neo4j, and API.
+        # Check Discovery Server, Postgres, Redis, Neo4j, API, and Phoenix.
         # If any service is down, call make start which is idempotent:
         #   - all healthy  → exits in seconds (reuses existing session)
         #   - some are down → restarts Singularity containers and re-registers
@@ -156,25 +159,33 @@ jobs:
 
           SERVICES_HEALTHY=false
           if [ -n "$SESSION_INFO" ]; then
-            REDIS_PORT=$(python3 -c "import json,sys; print(json.loads(sys.argv[1])['ports']['redis'])"      "$SESSION_INFO" 2>/dev/null || true)
-            PG_PORT=$(python3    -c "import json,sys; print(json.loads(sys.argv[1])['ports']['postgres'])"   "$SESSION_INFO" 2>/dev/null || true)
-            BOLT_PORT=$(python3  -c "import json,sys; print(json.loads(sys.argv[1])['ports']['neo4j_bolt'])" "$SESSION_INFO" 2>/dev/null || true)
-            API_PORT=$(python3   -c "import json,sys; print(json.loads(sys.argv[1])['ports']['api'])"        "$SESSION_INFO" 2>/dev/null || true)
+            REDIS_PORT=$(python3   -c "import json,sys; print(json.loads(sys.argv[1])['ports']['redis'])"               "$SESSION_INFO" 2>/dev/null || true)
+            PG_PORT=$(python3      -c "import json,sys; print(json.loads(sys.argv[1])['ports']['postgres'])"            "$SESSION_INFO" 2>/dev/null || true)
+            BOLT_PORT=$(python3    -c "import json,sys; print(json.loads(sys.argv[1])['ports']['neo4j_bolt'])"          "$SESSION_INFO" 2>/dev/null || true)
+            API_PORT=$(python3     -c "import json,sys; print(json.loads(sys.argv[1])['ports']['api'])"                 "$SESSION_INFO" 2>/dev/null || true)
+            PHOENIX_PORT=$(python3 -c "import json,sys; print(json.loads(sys.argv[1])['ports'].get('phoenix', ''))"    "$SESSION_INFO" 2>/dev/null || true)
 
-            REDIS_OK=false; PG_OK=false; NEO4J_OK=false; API_OK=false
-            _port_open "${REDIS_PORT}"  && REDIS_OK=true  || true
-            _port_open "${PG_PORT}"     && PG_OK=true     || true
-            _port_open "${BOLT_PORT}"   && NEO4J_OK=true  || true
+            REDIS_OK=false; PG_OK=false; NEO4J_OK=false; API_OK=false; PHOENIX_OK=false
+            _port_open "${REDIS_PORT}"    && REDIS_OK=true   || true
+            _port_open "${PG_PORT}"       && PG_OK=true      || true
+            _port_open "${BOLT_PORT}"     && NEO4J_OK=true   || true
             curl -sf "http://localhost:${API_PORT}/health" >/dev/null 2>&1 && API_OK=true || true
+            # When PHOENIX_PORT is absent the session pre-dates Phoenix support;
+            # PHOENIX_OK stays false so SERVICES_HEALTHY fails and make start
+            # is called, which starts Phoenix and updates the session.
+            if [ -n "$PHOENIX_PORT" ]; then
+              _port_open "${PHOENIX_PORT}" && PHOENIX_OK=true || true
+            fi
 
             echo "Service health check:"
             echo "  Discovery Server (pid ${DISCO_PID}, port ${DISCO_PORT}): OK"
-            echo "  Postgres  port ${PG_PORT}     : ${PG_OK}"
-            echo "  Redis     port ${REDIS_PORT}  : ${REDIS_OK}"
-            echo "  Neo4j bolt port ${BOLT_PORT}  : ${NEO4J_OK}"
-            echo "  API       port ${API_PORT}    : ${API_OK}"
+            echo "  Postgres  port ${PG_PORT}       : ${PG_OK}"
+            echo "  Redis     port ${REDIS_PORT}    : ${REDIS_OK}"
+            echo "  Neo4j bolt port ${BOLT_PORT}    : ${NEO4J_OK}"
+            echo "  API       port ${API_PORT}      : ${API_OK}"
+            echo "  Phoenix   port ${PHOENIX_PORT}  : ${PHOENIX_OK}"
 
-            if $REDIS_OK && $PG_OK && $NEO4J_OK && $API_OK; then
+            if $REDIS_OK && $PG_OK && $NEO4J_OK && $API_OK && $PHOENIX_OK; then
               SERVICES_HEALTHY=true
             fi
           else
@@ -281,6 +292,44 @@ jobs:
             -v -s \
             --tb=short \
             --junitxml=test-results/junit-int.xml
+
+      - name: Run phoenix integration test
+        run: |
+          # Resolve Phoenix port from the active Discovery Server session and
+          # verify it is responding before running pytest.
+          SESSION_KEY="${USER}@$(hostname -s)"
+          DISCO_FILE=".potpie-sessions/${SESSION_KEY}.discovery"
+          DISCO_PORT=$(python3 -c "import json; print(json.load(open('$DISCO_FILE'))['port'])" 2>/dev/null || true)
+          if [ -n "$DISCO_PORT" ]; then
+            SESSION_INFO=$(curl -sf "http://127.0.0.1:${DISCO_PORT}/session/${SESSION_KEY}" 2>/dev/null || true)
+          fi
+          if [ -z "$SESSION_INFO" ]; then
+            echo "ERROR: Could not retrieve session info from Discovery Server. Backend may not be running."
+            exit 1
+          fi
+          PHOENIX_PORT=$(python3 -c "import json,sys; print(json.loads(sys.argv[1])['ports'].get('phoenix', ''))" "$SESSION_INFO" 2>/dev/null || true)
+          if [ -z "$PHOENIX_PORT" ]; then
+            echo "ERROR: Phoenix port not found in session. Ensure the backend was started with Phoenix support."
+            exit 1
+          fi
+
+          # Wait for Phoenix HTTP endpoint to be ready.
+          echo "Checking Phoenix on port ${PHOENIX_PORT}..."
+          for _i in $(seq 1 10); do
+            curl -sf "http://127.0.0.1:${PHOENIX_PORT}/" >/dev/null 2>&1 && break
+            echo "  Phoenix not ready yet (attempt ${_i}/10) — waiting 3s..."
+            sleep 3
+          done
+          curl -sf "http://127.0.0.1:${PHOENIX_PORT}/" >/dev/null 2>&1 || {
+            echo "ERROR: Phoenix is not responding on port ${PHOENIX_PORT} after 30s."
+            exit 1
+          }
+          echo "Phoenix is healthy on port ${PHOENIX_PORT}."
+
+          uv run pytest tests/integration-tests/test_phoenix.py \
+            -v -s \
+            --tb=short \
+            --junitxml=test-results/junit-int-phoenix.xml
 
       - name: Clean up potpie-data
         if: always()

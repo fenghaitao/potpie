@@ -130,6 +130,8 @@ def create_app(
                     "neo4j_bolt": req.preferred_neo4j_bolt_port,
                     "neo4j_http": req.preferred_neo4j_http_port,
                     "api": req.preferred_api_port,
+                    "phoenix": req.preferred_phoenix_port,
+                    "phoenix_grpc": req.preferred_phoenix_grpc_port,
                 },
             )
         except Exception as exc:

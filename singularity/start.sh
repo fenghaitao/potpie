@@ -272,6 +272,69 @@ REDIS_PORT=$(python3      -c "import json,sys; d=json.loads(sys.argv[1]); print(
 SNG_NEO4J_BOLT_PORT=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(d['ports']['neo4j_bolt'])" "$SESSION_RESPONSE")
 SNG_NEO4J_HTTP_PORT=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(d['ports']['neo4j_http'])" "$SESSION_RESPONSE")
 API_PORT=$(python3        -c "import json,sys; d=json.loads(sys.argv[1]); print(d['ports']['api'])"        "$SESSION_RESPONSE")
+# Phoenix ports use .get() for backward-compatibility: an older Discovery Server
+# that pre-dates Phoenix support will not include these keys.  If they are absent
+# we restart the Discovery Server so the new code is picked up.
+PHOENIX_PORT=$(python3    -c "import json,sys; d=json.loads(sys.argv[1]); print(d['ports'].get('phoenix', ''))"      "$SESSION_RESPONSE")
+PHOENIX_GRPC_PORT=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(d['ports'].get('phoenix_grpc', ''))" "$SESSION_RESPONSE")
+
+if [ -z "$PHOENIX_PORT" ] || [ -z "$PHOENIX_GRPC_PORT" ]; then
+    echo "WARNING: Discovery Server does not expose Phoenix ports (older version detected). Restarting..."
+    _old_disco_pid=$(python3 -c "import json; print(json.load(open('${DISCOVERY_FILE}')).get('pid',''))" 2>/dev/null || true)
+    if [ -n "$_old_disco_pid" ] && kill -0 "$_old_disco_pid" 2>/dev/null; then
+        _cmdline=$(tr '\0' ' ' < "/proc/${_old_disco_pid}/cmdline" 2>/dev/null || true)
+        if echo "$_cmdline" | grep -q "potpie.discovery"; then
+            kill "$_old_disco_pid" 2>/dev/null || true
+            echo "Killed old Discovery Server PID ${_old_disco_pid}."
+        fi
+    fi
+    rm -f "${DISCOVERY_FILE}"
+
+    # Start a fresh Discovery Server with updated code.
+    rm -f "$DISCOVERY_TMP"
+    NEO4J_DATA_PATH="${PWD}/singularity/potpie-data/neo4j/data"
+    DISCOVERY_LOG="${SESSION_DIR}/${SESSION_KEY}.discovery.log"
+    : >>"$DISCOVERY_LOG"
+    PYTHONPATH="${PWD}" uv run python -m potpie.discovery \
+        --port-file "$DISCOVERY_TMP" \
+        --neo4j-data "$NEO4J_DATA_PATH" >>"$DISCOVERY_LOG" 2>&1 &
+    DISCO_PID=$!
+
+    DISCOVERY_STARTUP_WAIT_SEC="${DISCOVERY_STARTUP_WAIT_SEC:-300}"
+    _disco_deadline=$((DISCOVERY_STARTUP_WAIT_SEC * 2))
+    for _i in $(seq 1 "$_disco_deadline"); do
+        [ -f "$DISCOVERY_TMP" ] && break
+        sleep 0.5
+    done
+    if [ ! -f "$DISCOVERY_TMP" ]; then
+        echo "ERROR: Restarted Discovery Server did not write its port file within ${DISCOVERY_STARTUP_WAIT_SEC}s."
+        kill "$DISCO_PID" 2>/dev/null || true
+        exit 1
+    fi
+    DISCOVERY_PORT=$(cat "$DISCOVERY_TMP")
+    rm -f "$DISCOVERY_TMP"
+    python3 -c "
+import json
+json.dump({'port': ${DISCOVERY_PORT}, 'pid': ${DISCO_PID}}, open('${DISCOVERY_FILE}', 'w'))
+"
+    for _i in $(seq 1 20); do
+        curl -sf "http://127.0.0.1:${DISCOVERY_PORT}/health" >/dev/null 2>&1 && break
+        sleep 0.5
+    done
+    echo "Restarted Discovery Server on port ${DISCOVERY_PORT}."
+
+    # Re-request the session from the refreshed server.
+    SESSION_RESPONSE=$(curl -sf -X POST "http://127.0.0.1:${DISCOVERY_PORT}/session" \
+        -H "Content-Type: application/json" \
+        -d "{\"session_id\": \"${SESSION_KEY}\", \"user\": \"${POTPIE_USER}\", \"host\": \"${POTPIE_HOST}\"}" \
+        2>/dev/null) || {
+        echo "ERROR: Failed to create session via refreshed Discovery Server."
+        exit 1
+    }
+    PHOENIX_PORT=$(python3    -c "import json,sys; d=json.loads(sys.argv[1]); print(d['ports']['phoenix'])"      "$SESSION_RESPONSE")
+    PHOENIX_GRPC_PORT=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(d['ports']['phoenix_grpc'])" "$SESSION_RESPONSE")
+fi
+
 POSTGRES_SERVER=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(d['postgres_server'])"    "$SESSION_RESPONSE")
 NEO4J_URI=$(python3       -c "import json,sys; d=json.loads(sys.argv[1]); print(d['neo4j_uri'])"          "$SESSION_RESPONSE")
 REDIS_URL=$(python3       -c "import json,sys; d=json.loads(sys.argv[1]); print(d['redis_url'])"          "$SESSION_RESPONSE")
@@ -283,6 +346,8 @@ echo "  redis:       ${REDIS_PORT}"
 echo "  neo4j bolt:  ${SNG_NEO4J_BOLT_PORT}"
 echo "  neo4j http:  ${SNG_NEO4J_HTTP_PORT}"
 echo "  api:         ${API_PORT}"
+echo "  phoenix:     ${PHOENIX_PORT}"
+echo "  phoenix grpc:${PHOENIX_GRPC_PORT}"
 
 # ── Update .env with the allocated ports ─────────────────────────────────────
 # This runs for BOTH the "reuse" and "fresh start" paths so that any tool or
@@ -306,6 +371,8 @@ _dotenv_set "REDISPORT"        "${REDIS_PORT}"
 _dotenv_set "BROKER_URL"       "${REDIS_URL}"
 _dotenv_set "API_PORT"         "${API_PORT}"
 _dotenv_set "API_URL"          "http://localhost:${API_PORT}"
+_dotenv_set "PHOENIX_PORT"     "${PHOENIX_PORT}"
+_dotenv_set "PHOENIX_GRPC_PORT" "${PHOENIX_GRPC_PORT}"
 echo "[start.sh] .env updated with dynamically allocated ports."
 
 # ── Update potpie-ui/.env so the UI frontend points to the correct API port ──
@@ -333,6 +400,7 @@ fi
 # Verify the services actually respond before skipping the full startup.
 if _port_open "$POSTGRES_PORT" && _port_open "$REDIS_PORT" && \
    _port_open "$SNG_NEO4J_BOLT_PORT" && \
+   _port_open "$PHOENIX_PORT" && \
    curl -sf "http://localhost:${API_PORT}/health" >/dev/null 2>&1; then
     echo "Potpie backend for ${SESSION_KEY} is already running and healthy — reusing."
     export POSTGRES_SERVER NEO4J_URI REDISPORT REDIS_URL API_PORT
@@ -518,6 +586,10 @@ echo "Starting Celery worker..."
 celery -A app.celery.celery_app worker --loglevel=debug -Q "${CELERY_QUEUE_NAME}_process_repository,${CELERY_QUEUE_NAME}_agent_tasks" -E --concurrency=1 --pool=solo &
 CELERY_PID=$!
 
+echo "Starting Phoenix tracing server on port ${PHOENIX_PORT} (gRPC: ${PHOENIX_GRPC_PORT})..."
+PHOENIX_PORT="${PHOENIX_PORT}" PHOENIX_GRPC_PORT="${PHOENIX_GRPC_PORT}" .venv/bin/phoenix serve &
+PHOENIX_PID=$!
+
 # ── Register PIDs with Discovery Server ───────────────────────────────────────
 # Now that Gunicorn and Celery are running the Discovery Server can track them
 # for automatic cleanup on TTL expiry.
@@ -534,7 +606,7 @@ HEARTBEAT_PID=$!
 
 curl -sf -X POST "http://127.0.0.1:${DISCOVERY_PORT}/session/${SESSION_KEY}/register" \
     -H "Content-Type: application/json" \
-    -d "{\"pids\": {\"gunicorn\": ${GUNICORN_PID}, \"celery\": ${CELERY_PID}, \"heartbeat\": ${HEARTBEAT_PID}}}" \
+    -d "{\"pids\": {\"gunicorn\": ${GUNICORN_PID}, \"celery\": ${CELERY_PID}, \"heartbeat\": ${HEARTBEAT_PID}, \"phoenix\": ${PHOENIX_PID}}}" \
     >/dev/null 2>&1 || echo "Warning: could not register PIDs with Discovery Server (non-fatal)"
 
 # Poll the API health endpoint until the server is accepting requests.
