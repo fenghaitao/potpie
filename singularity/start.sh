@@ -393,9 +393,15 @@ done
 
 # Wait for redis to be ready
 echo "Waiting for redis to be ready..."
+_redis_wait=0
 until singularity exec instance://redis1 redis-cli -p "${REDIS_PORT}" ping 2>/dev/null | grep -q PONG; do
   echo "Redis is unavailable - sleeping"
   sleep 2
+  _redis_wait=$((_redis_wait + 2))
+  if [ "${_redis_wait}" -ge 60 ]; then
+    echo "ERROR: Redis did not become ready after 60s. Check singularity instance logs."
+    exit 1
+  fi
 done
 echo "Redis is up"
 

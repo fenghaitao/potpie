@@ -1,5 +1,9 @@
 #!/bin/bash
 export LC_ALL=C
 export REDIS_PORT=${REDIS_PORT:-6379}
-# Write a minimal runtime config so the port can be overridden via REDIS_PORT env var
-printf "port %s\n" "$REDIS_PORT" > /data/redis-runtime.conf
+# Write redis-runtime.conf only if it does not already exist.
+# up.sh writes the file from the host with the correct dynamic port before
+# the instance starts; we must not overwrite it here with the default 6379.
+if [ ! -f /data/redis-runtime.conf ]; then
+    printf "port %s\ndir /data\n" "$REDIS_PORT" > /data/redis-runtime.conf
+fi

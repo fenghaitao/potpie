@@ -53,6 +53,10 @@ jobs:
           # stale .venv would persist across checkouts and cause up.sh to try (and
           # fail) to install from an empty submodule directory.
           rm -rf singularity/singularity-compose/.venv
+          # Remove stale service data (Redis RDB, Postgres data, Neo4j data) so
+          # containers always start clean. Guards against incompatible data left by
+          # a prior run if the end-of-run cleanup step was skipped (e.g. runner killed).
+          rm -rf singularity/potpie-data
           # Allow OS/NFS to release file handles before checkout wipes the directory.
           sleep 3
 
@@ -108,6 +112,11 @@ jobs:
           PYTHONDONTWRITEBYTECODE: "1"
           ENABLE_MULTI_AGENT: "false"
 
+      - name: Login to Docker Hub (reduce Singularity pull rate-limit exposure)
+        run: |
+          echo "${{ secrets.DOCKER_HUB_TOKEN }}" | singularity remote login \
+            --username "${{ secrets.DOCKER_HUB_USERNAME }}" \
+            --password-stdin docker://docker.io 2>/dev/null || true
 
       - name: Ensure backend services are healthy
         # Check Discovery Server, Postgres, Redis, Neo4j, and API.

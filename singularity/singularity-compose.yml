@@ -2,7 +2,7 @@ version: "2.0"
 instances:
 
   postgres:
-    image: docker://postgres:latest
+    image: docker://postgres:16
     volumes:
       - ./potpie-data/postgres:/var/lib/postgresql/data
       - ./potpie-data/run/postgresql:/var/run/postgresql
@@ -13,7 +13,7 @@ instances:
       background: true
 
   neo4j:
-    image: docker://neo4j:latest
+    image: docker://neo4j:5
     volumes:
       - ./potpie-data/neo4j/data:/data
       - ./potpie-data/neo4j/logs:/logs
@@ -27,7 +27,7 @@ instances:
       background: true
 
   redis:
-    image: docker://redis:latest
+    image: docker://redis:7
     volumes:
       - ./potpie-data/redis:/data
       - ./potpie-data/run/redis:/var/run/redis

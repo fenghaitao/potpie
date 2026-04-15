@@ -18,6 +18,12 @@ if [ -z "$SINGULARITY_TMPDIR" ] || [ ! -d "$SINGULARITY_TMPDIR" ]; then
 fi
 unset TMPDIR
 
+# Prevent Singularity from auto-binding the user's $HOME (which is on shared
+# NFS) into containers.  Without this, Redis (and other containers) default
+# their CWD to $HOME and may write files (e.g. dump.rdb) there, causing
+# conflicts between runners that share the same NFS home directory.
+export SINGULARITY_NO_HOME=1
+
 # NEO4J_URI, NEO4J_USERNAME and NEO4J_PASSWORD are application-level variables
 # (bolt connection string and app credentials used by gunicorn/celery).
 # Do NOT pass them into Singularity containers: the neo4j Docker image
@@ -75,6 +81,14 @@ mkdir -p potpie-data/postgres \
          potpie-data/run/neo4j \
          potpie-data/redis \
          potpie-data/run/redis
+
+# Write redis-runtime.conf from the host so the dynamic port is baked in
+# before the container starts.  The container's env/redis.sh also does this
+# but singularity-compose may not propagate SINGULARITYENV_* vars reliably.
+# Explicitly set 'dir /data' so Redis saves/loads dump.rdb inside the
+# bind-mounted volume, not the container's inherited working directory.
+printf "port %s\ndir /data\n" "$REDIS_PORT" > potpie-data/redis/redis-runtime.conf
+echo "Written redis-runtime.conf: $(cat potpie-data/redis/redis-runtime.conf)"
 
 PG_DATA_DIR="potpie-data/postgres"
 
