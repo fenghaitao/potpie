@@ -194,12 +194,17 @@ def initialize_logfire_tracing(
         bool: True if initialization successful, False otherwise
 
     Environment Variables:
+        LOGFIRE_ENABLED: Set to "true" to enable Logfire tracing (default: "false")
         LOGFIRE_SEND_TO_CLOUD: Set to "false" to disable sending traces to Logfire cloud (default: "true")
         LOGFIRE_TOKEN: API token for Logfire (required for cloud tracing)
         LOGFIRE_PROJECT_NAME: Project name in Logfire UI (optional)
         ENV: Environment identifier - used as "environment" attribute in traces (default: "local")
     """
     global _LOGFIRE_INITIALIZED
+
+    # Check if Logfire is explicitly disabled
+    if os.getenv("LOGFIRE_ENABLED", "false").lower() != "true":
+        return False
 
     # Check if cloud sending is disabled via env var
     if os.getenv("LOGFIRE_SEND_TO_CLOUD", "true").lower() == "false":

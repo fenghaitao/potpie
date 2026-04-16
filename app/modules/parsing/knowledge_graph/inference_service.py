@@ -1416,13 +1416,14 @@ class InferenceService:
                     returned_ids = {d.node_id for d in response.docstrings}
                     skipped      = [req for req in batch if req.node_id not in returned_ids]
 
-                    # Generate embeddings for returned docstrings
+                    # Generate embeddings for returned docstrings in one batched call
                     emb_start = time.time()
                     docstring_embeddings: Dict[str, List[float]] = {}
-                    for doc in response.docstrings:
-                        docstring_embeddings[doc.node_id] = self.generate_embedding(
-                            doc.docstring
-                        )
+                    if response.docstrings:
+                        texts = [doc.docstring for doc in response.docstrings]
+                        vectors = self.embedding_model.encode(texts, show_progress_bar=False)
+                        for doc, vec in zip(response.docstrings, vectors):
+                            docstring_embeddings[doc.node_id] = vec.tolist()
                     embedding_times.append(time.time() - emb_start)
 
                     # Write to inference cache
