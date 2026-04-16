@@ -39,7 +39,7 @@ class CypherGenerator:
 
     async def generate(self, nl_query: str) -> str:
         """Translate *nl_query* into a Cypher query string using the nl-cypher skill."""
-        logger.info("CypherGenerator: generating Cypher for query=%r", nl_query)
+        logger.info(f"CypherGenerator: generating Cypher for query={nl_query!r}")
 
         prompt = (
             f"Use the nl-cypher skill to translate this question into a Neo4j Cypher query. "
@@ -72,5 +72,5 @@ class CypherGenerator:
         if not raw.endswith(";"):
             raw += ";"
 
-        logger.info("CypherGenerator: generated Cypher=%r", raw)
+        logger.info(f"CypherGenerator: generated Cypher={raw!r}")
         return raw
