@@ -228,9 +228,30 @@ def _run_workflow(potpie_cli_runner, simics_project_dir: Path) -> None:
         print(f"[{_ts()}] cargo already available at {cargo_bin}")
 
     # ------------------------------------------------------------------
-    # Step 0.2: Remove any pre-existing project entry for this repository
+    # Step 0.2: Always rebuild dml-language-server (dfa + dls binaries)
     # ------------------------------------------------------------------
-    print(f"[{_ts()}] Step 0.2: Checking for existing project entry")
+    _dls_root = _ROOT / "dml-language-server"
+    print(f"[{_ts()}] Step 0.2: Running cargo build --release in {_dls_root}")
+    cargo_build_result = subprocess.run(
+        ["cargo", "build", "--release", "--manifest-path", "./Cargo.toml"],
+        capture_output=True,
+        text=True,
+        cwd=str(_dls_root),
+    )
+    if cargo_build_result.stdout:
+        print(f"[{_ts()}] cargo build stdout:\n{cargo_build_result.stdout}")
+    if cargo_build_result.stderr:
+        print(f"[{_ts()}] cargo build stderr:\n{cargo_build_result.stderr}")
+    assert cargo_build_result.returncode == 0, (
+        f"cargo build --release failed (exit {cargo_build_result.returncode}):\n"
+        f"{cargo_build_result.stderr}"
+    )
+    print(f"[{_ts()}] cargo build completed successfully")
+
+    # ------------------------------------------------------------------
+    # Step 0.3: Remove any pre-existing project entry for this repository
+    # ------------------------------------------------------------------
+    print(f"[{_ts()}] Step 0.3: Checking for existing project entry")
     list_result = potpie_cli_runner("projects", "list", "--json", check=False)
     print(f"[{_ts()}] projects list exit code: {list_result.returncode}")
     if list_result.stdout:
