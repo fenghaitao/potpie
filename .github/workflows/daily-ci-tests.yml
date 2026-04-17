@@ -20,6 +20,13 @@ jobs:
     env:
       UV_PYTHON: ${{ matrix.python-version }}
       UV_LINK_MODE: copy
+      # Logfire tracing — CI_LOGFIRE_ENABLED/LEVEL are secrets (sensitive toggle);
+      # CI_LOGFIRE_BACKUP_PATH is a repository *variable* (not secret) so it
+      # appears unmasked in logs.
+      PYDANTIC_DEEP_LOGFIRE: ${{ vars.CI_LOGFIRE_ENABLED }}
+      PYDANTIC_DEEP_LOG_LEVEL: ${{ vars.CI_LOGFIRE_LEVEL }}
+      CI_LOGFIRE_ENABLED: ${{ vars.CI_LOGFIRE_ENABLED }}
+      CI_LOGFIRE_BACKUP_PATH: ${{ vars.CI_LOGFIRE_BACKUP_PATH }}
 
     steps:
       - name: Stop backend before clean checkout
@@ -54,6 +61,13 @@ jobs:
       - name: Checkout submodules
         run: |
           git submodule update --init --recursive
+
+      - name: Clear logfire sessions
+        if: env.CI_LOGFIRE_ENABLED == 'true'
+        run: |
+          rm -rf .pydantic-deep/sessions
+          mkdir -p .pydantic-deep/sessions
+          echo "Logfire sessions directory cleared."
 
       - name: Prepare Python & venv (install dev extra -> pytest)
         run: |
@@ -186,6 +200,16 @@ jobs:
             --tb=short \
             --junitxml=test-results/junit-int-scip-dml.xml
 
+      - name: Run scip-python integration test
+        # End-to-end scip-python parsing test: sparse-checks out
+        # srv-pm/modules/srv-pm-testlib from intel-restricted/applications.simulators.isim.vp,
+        # then verifies expected nodes and edges in the Neo4j knowledge graph.
+        run: |
+          uv run pytest tests/integration-tests/scip-python/test_scip_python.py \
+            -v -s \
+            --tb=short \
+            --junitxml=test-results/junit-int-scip-python.xml
+
       - name: Run integration tests
         # Ideally we should run all tests under integration tests folder,
         # currently only run the below test.
@@ -230,6 +254,38 @@ jobs:
             -v -s \
             --tb=short \
             --junitxml=test-results/junit-int.xml
+
+      - name: Backup logfire sessions
+        if: always()
+        run: |
+          if [ "${CI_LOGFIRE_ENABLED}" != "true" ] || [ -z "${CI_LOGFIRE_BACKUP_PATH}" ]; then
+            echo "Logfire backup skipped (CI_LOGFIRE_ENABLED=${CI_LOGFIRE_ENABLED})."
+            exit 0
+          fi
+          TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+          SHA_SHORT="${GITHUB_SHA:0:8}"
+          WORKFLOW_SAFE=$(echo "${GITHUB_WORKFLOW}" | tr ' /' '-' | tr -cd '[:alnum:]_-')
+          DEST="${CI_LOGFIRE_BACKUP_PATH}/${WORKFLOW_SAFE}_${GITHUB_RUN_ID}_${SHA_SHORT}_${TIMESTAMP}"
+          mkdir -p "$DEST"
+          if [ -d .pydantic-deep/sessions ] && [ "$(ls -A .pydantic-deep/sessions 2>/dev/null)" ]; then
+            cp -r .pydantic-deep/sessions/. "$DEST/"
+            SESSION_COUNT=$(ls .pydantic-deep/sessions | wc -l)
+            echo "Logfire sessions backed up to $DEST (${SESSION_COUNT} session(s))."
+            echo ""
+            echo "--- To view traces in Phoenix ---"
+            echo "1. Ensure backend services are running:"
+            echo "     make start"
+            echo "2. Upload each session (replace <session_id> with a directory name from $DEST):"
+            for _s in .pydantic-deep/sessions/*/; do
+              _sid=$(basename "$_s")
+              echo "     pydantic-deep traces upload ${_sid} --dir ${DEST}"
+            done
+            echo "3. Check the PHOENIX_PORT in .env, then open in your browser:"
+            echo "     http://localhost:<PHOENIX_PORT>"
+            echo "--------------------------------"
+          else
+            echo "No sessions found to back up."
+          fi
 
       - name: Clean up potpie-data
         if: always()
