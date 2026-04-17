@@ -290,14 +290,15 @@ class RepoMap:
 
         for defn in doc_record.definitions:
             if defn.locations:
-                _, start_line, end_line = defn.locations[0]
+                rel_path, start_line, end_line = defn.locations
             else:
                 start_line = 0
                 end_line = 0
+            assert not rel_path or rel_path == rel_fname, f"Definition {defn.symbol} has mismatched rel_path {rel_path} vs {rel_fname}"
             yield Tag(
                 rel_fname=rel_fname,
                 fname=fname,
-                name=defn.symbol,
+                name=defn.symbol if defn.kind == "device" else f"{rel_path}:{defn.symbol}" if rel_path else defn.symbol,
                 source=None,
                 kind="def",
                 line=start_line,
@@ -311,8 +312,8 @@ class RepoMap:
             yield Tag(
                 rel_fname=rel_fname,
                 fname=fname,
-                name=ref.callee,
-                source=ref.caller,
+                name=f"{ref.callee_file}:{ref.callee}" if ref.callee_file else ref.callee,
+                source=f"{ref.caller_file}:{ref.caller}" if ref.caller_file else ref.caller,
                 kind="ref",
                 line=ref.line,
                 end_line=ref.end_line if ref.end_line >= 0 else ref.line,
@@ -1038,8 +1039,19 @@ class RepoMap:
                         f"Running scip_dml.gen_scip on device={device_rel}, "
                         f"platform={project}, output={scip_output}"
                     )
-                    dml_gen_scip(device_rel, project, repo_dir, scip_output)
-                    records = dml_build_nodes(scip_output, repo_dir, False)
+                    result = dml_gen_scip(device_rel, project, repo_dir, scip_output)
+                    if result is None:
+                        logger.warning(f"dml_gen_scip returned None for device={device_rel}")
+                        continue
+                    device_name, _ = result
+                    if not device_name:
+                        raise RuntimeError(f"dml_gen_scip failed to return device name for {device_rel}")
+
+                    device_file = str(Path(project + "/" + device_rel))
+                    records = dml_build_nodes(device_name, device_file, scip_output, repo_dir, False)
+                    if records is None:
+                        logger.warning(f"dml_build_nodes returned None for device={device_rel}")
+                        continue
                     counts = [0, 0, 0]  # docs, defs, relationships
                     for rec in records:
                         self.dml_docs[rec.relative_path] = rec
@@ -1246,7 +1258,7 @@ class RepoMap:
                     file_node_name = file_rel_path
                     file_text = self.io.read_text(file_path) or ""
                     if not G.has_node(file_node_name):
-                        logger.info(f"Adding node (type=FILE): {file_node_name}")
+                        logger.debug(f"Adding node (type=FILE): {file_node_name}")
                         G.add_node(
                             file_node_name,
                             file=file_rel_path,
@@ -1317,7 +1329,7 @@ class RepoMap:
 
                             # Add node
                             if not G.has_node(node_name):
-                                logger.info(f"Adding node (type={node_type}: {node_name})")
+                                logger.debug(f"Adding node (type={node_type}: {node_name})")
                                 G.add_node(
                                     node_name,
                                     file=file_rel_path,
@@ -1330,16 +1342,15 @@ class RepoMap:
                                 )
 
                                 # Add CONTAINS relationship from file
-                                if not (file_ext==".dml" and using_scip and node_type=="INTERFACE"):
-                                    rel_key = (file_node_name, node_name, "CONTAINS")
-                                    if rel_key not in seen_relationships:
-                                        G.add_edge(
-                                            file_node_name,
-                                            node_name,
-                                            type="CONTAINS",
-                                            ident=tag.name,
-                                        )
-                                        seen_relationships.add(rel_key)
+                                rel_key = (file_node_name, node_name, "CONTAINS")
+                                if rel_key not in seen_relationships:
+                                    G.add_edge(
+                                        file_node_name,
+                                        node_name,
+                                        type="CONTAINS",
+                                        ident=tag.name,
+                                    )
+                                    seen_relationships.add(rel_key)
 
                             # Record definition — use tag.name as the lookup key
                             # (SCIP symbol for Python/DML, short name for tree-sitter)
@@ -1404,7 +1415,7 @@ class RepoMap:
                     )
                     if created:
                         rel_type_counts["IMPORTS"] += 1
-                        logger.info(f"Adding edge IMPORTS: {src_f} -> {tgt_f}")
+                        logger.debug(f"Adding edge IMPORTS: {src_f} -> {tgt_f}")
                 else:
                     logger.warning(
                         f"DML/Python IMPORTS edge skipped (node missing): "
@@ -1422,7 +1433,6 @@ class RepoMap:
 
                     if G.has_node(source) and G.has_node(target):
                         mapped_rel_type = _REL_KIND_TO_EDGE_TYPE.get(rel_type, "REFERENCES")
-                        logger.debug(f"Adding edge {mapped_rel_type}: {source} -> {target} (ident={ident})")
                         created = RepoMap.create_relationship(
                             G,
                             source,
@@ -1436,6 +1446,7 @@ class RepoMap:
                             },
                         )
                         if created:
+                            logger.debug(f"Adding edge {mapped_rel_type}: {source} -> {target} (ident={ident})")
                             rel_type_counts[mapped_rel_type] += 1
 
                         # For cross-file REFERENCES, also emit a file-level IMPORTS edge

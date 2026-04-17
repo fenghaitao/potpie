@@ -107,10 +107,10 @@ def prepare_dls_tools() -> Path:
 class SymbolLocation:
     """A temporary symbol definition with source location, kind, extend list."""
     symbol: str
+    locations: tuple[str, int, int]  # (relative_path, start_line, end_line)
     # Human-readable kind: method | template | interface | implement | namespace | object | ...
     kind: str = "unknown"
     parent: str | None = None  # for nested symbols (e.g. register fields), the parent symbol
-    locations: list[tuple[str, int, int]] = field(default_factory=list)  # can have multiple locations due to partials
     extends: set[str] = field(default_factory=set)  # the list of extended templates
     code: list[str] = field(default_factory=list)  # optional source code snippets for the definition
 
@@ -124,6 +124,8 @@ class Relationship:
     kind: str
     caller: str
     callee: str
+    caller_file: str
+    callee_file: str
     line: int = -1
     end_line: int = -1
 
@@ -210,6 +212,7 @@ def gen_scip(
     if not device_file.exists():
         raise RuntimeError(f"Device file not found: {device_file}")
 
+
     # ── STEP 1: resolve/ensure compile_info file exists ────────────────────
     # Derive from platform_path and regenerate via cmake if missing.
     compile_info_path = platform_path / "bt" / "dml_compile_commands.json"
@@ -218,11 +221,9 @@ def gen_scip(
         raise RuntimeError(f"{compile_info_path} was not produced — check CMake output")
 
     # ── STEP 2: extract device name from 'device <name>;' ────────────────────
-    text = device_file.read_text(encoding="utf-8", errors="replace")
-    m = re.search(r'\bdevice\s+(\w+)\s*;', text)
-    if not m:
-        raise RuntimeError(f"Could not find 'device <name>;' in {device_file}")
-    device_name = m.group(1)
+    device_name = get_device_node(device_file)
+    if not device_name:
+        raise RuntimeError(f"Could not extract device name from {device_file} (missing 'device <name>;' declaration)")
 
     scip_out = Path(scip_output) if scip_output else Path(f"{device_name}.scip")
 
@@ -244,7 +245,7 @@ def gen_scip(
     )
 
     print(f"SCIP index: {scip_out}")
-    return str(scip_out)
+    return device_name, str(scip_out)
 
 
 def symbol_to_kind(sym: str) -> str:
@@ -289,6 +290,7 @@ _PROTO_KIND_LABELS: dict[int, str] = {
     21: "interface",
     26: "method",
     33: "object",
+    55: "typealias",
 }
 
 _COMPOSITE_OBJECT_TYPE = {'port', 'bank', 'register',
@@ -310,10 +312,15 @@ def _resolve_kind(sym_info) -> str:
                     label = doc_str if doc_str in _COMPOSITE_OBJECT_TYPE else "unknown"
                 elif label == "method" and "method default" in doc_str:
                     label = "unknown"
+                elif label == "typealias" and sym_info.symbol.endswith("#"):
+                    if doc_str == "extern typedef":
+                        label = "struct"
+                    else:
+                        label = "unknown"
             return label
     return "unknown"
 
-def dml_short_name(sym: str) -> str:
+def dml_short_name(sym: str) -> str | None:
     """Extract a short readable name from a DML SCIP symbol descriptor.
 
     DML SCIP symbols follow the format::
@@ -325,12 +332,20 @@ def dml_short_name(sym: str) -> str:
     return the last slash-separated component.
     """
     descriptor = sym.split(" ", 4)[-1] if " " in sym else sym
+    descriptor = descriptor.replace('`', '')
+    assert descriptor.count('.dml.') >= 1, f"Unexpected symbol format (expected at least one '.dml.'): {sym}"
+    n = descriptor.rsplit('.dml.', 1)[-1]
+    if not n:
+        return None
+    if "#" in n:
+        n = n.replace("#", ".")
     # Strip trailing descriptor kind suffixes
-    name = descriptor.rstrip("#/(). ")
-    return name or sym
+    name = n.rstrip("#/(). ")
+    return name
 
 def convert_path(sym: str) -> str:
     # Split into backtick-wrapped and non-backtick parts
+    sym = sym.rstrip('/(). ')
     parts = re.split(r'(`[^`]*`)', sym)
     result = []
     for part in parts:
@@ -339,6 +354,20 @@ def convert_path(sym: str) -> str:
         else:
             result.append(part.replace('.', '/'))  # replace dots with slashes
     return ''.join(result).strip()
+
+
+def get_device_node(device_file) -> Optional[str]:
+    """Return the device identifier declared in *device_file*.
+
+    Searches for the first line matching ``device <objident> ;`` (DML syntax)
+    and returns the captured identifier, or ``None`` if no match is found.
+    """
+    with open(device_file, "r", encoding="utf-8") as fh:
+        for line in fh:
+            m = re.match(r"device\s+(\w+)\s*;\s*$", line.rstrip("\n"))
+            if m:
+                return m.group(1)
+    return None
 
 
 def get_record_for_path(records: list[DocumentRecord], relative_path: Optional[str]) -> DocumentRecord:
@@ -352,7 +381,7 @@ def get_record_for_path(records: list[DocumentRecord], relative_path: Optional[s
     records.append(new_record)
     return new_record
 
-def build_nodes_and_relationship(scip_path: str, root: str, debug: bool = False) -> list:
+def build_nodes_and_relationship(device_name: str, device_file: str, scip_path: str, root: str, debug: bool = False) -> list:
     """Read a SCIP index and build typed symbol nodes with relationships."""
     if not Path(scip_path).exists():
         raise RuntimeError(f"Index not found: {scip_path} (run gen_scip first)")
@@ -373,17 +402,21 @@ def build_nodes_and_relationship(scip_path: str, root: str, debug: bool = False)
 
     # ── Pass 1: build SymbolLocation nodes from occurrences ───────────────────
     seen_definitions: dict[str, SymbolLocation] = {}
+    seen_interfaces: dict[str, SymbolLocation] = {}
     interfaces: dict[str, set[str]] = {}
     records: list[DocumentRecord] = []
     device_node = None
     symbol_infors_per_doc: dict[str, dict[str, tuple[str, list[str]]]] = {}
     method_symbol_infors = set()
+    pending_function_calls = set()  # (caller_method_sym, callee_method_sym, line, end_line)
 
     for doc in index.documents:
         #  ── Pass 1: setup symbol kind lookup table ─────────────────
         # classify symbols by their SymbolInformation.kind and build a lookup dict.
         symbol_infors = {} # symbol → (kind, [extended templates])
         for sym_info in doc.symbols:
+            if sym_info.symbol.startswith('local'):
+                continue  # skip local symbols which are not definitions and don't have relationships
             kind = _resolve_kind(sym_info)
             if kind == "unknown":
                 continue
@@ -393,6 +426,8 @@ def build_nodes_and_relationship(scip_path: str, root: str, debug: bool = False)
             for r in sym_info.relationships:
                 if r.is_implementation and symbol_to_kind(r.symbol) == "template":
                     r_desc = dml_short_name(r.symbol)
+                    if not r_desc:
+                        continue
                     _extends.append(r_desc)
             symbol_infors[sym_info.symbol] = (kind, _extends)
         symbol_infors_per_doc[doc.relative_path] = symbol_infors
@@ -417,35 +452,55 @@ def build_nodes_and_relationship(scip_path: str, root: str, debug: bool = False)
 
         imports = set()
         implement_range = None
+        template_range = None
 
         for occ in sorted_occs:
-            if not occ.symbol or not occ.symbol.startswith("dml simics"):
+            if not occ.symbol or occ.symbol.startswith('local'):
                 continue  # highlight-only occurrence, no symbol
 
-            descriptor = dml_short_name(occ.symbol)
+            try:
+                descriptor = dml_short_name(occ.symbol)
+            except AssertionError:
+                continue  # skip non-DML or malformed symbols safely
+            if not descriptor:
+                continue
             start_line, end_line = _line_range(occ.enclosing_range or occ.range)
             if start_line < 0 or end_line < 0:
                 continue
             if implement_range and start_line >= implement_range[-1]:
-                implment_range = None
+                implement_range = None
+            if template_range and start_line >= template_range[-1]:
+                template_range = None
 
             if occ.symbol_roles & ROLE_DEFINITION:
                 if occ.symbol not in symbol_infors:
                     continue
                 kind, _extends = symbol_infors[occ.symbol]
 
-                # skip dml 1.4 statement
-                if kind == "template" and occ.symbol.endswith(".dml#"):
-                    continue
-
-                # skip default method inherited from template
-                last_defn = rec.definitions[-1] if rec.definitions else None
-                if kind == "method" and descriptor.count('.') >=2 and last_defn:
-                    _, s, e = last_defn.locations[0]
-                    if (s <= start_line and e >= end_line and
-                        last_defn.symbol != descriptor.rsplit('.', 1)[0]
-                        and last_defn.kind == "template"):
+                if kind == "template":
+                    template_range = (descriptor, start_line, end_line)
+                elif template_range and start_line >= template_range[1] and end_line <= template_range[2]:
+                    # skip definitions within template bodies, which are not real definitions but just part of the template implementation
+                    if "." in descriptor:
+                        parent_sym = descriptor.rsplit(".", 1)[0]
+                        if parent_sym != template_range[0]:
+                            continue
+                    if kind in ("register", "field"):
                         continue
+
+                # # skip dml 1.4 statement
+                # No such template definitions in dml-language-server with commit 6126faf2
+                # if kind == "template" and occ.symbol.endswith(".dml#"):
+                #     continue
+
+                # # skip default method inherited from template
+                # last_defn = rec.definitions[-1] if rec.definitions else None
+                # if kind == "method" and descriptor.count('.') >=2 and last_defn:
+                #     _, s, e = last_defn.locations[0]
+                #     if (s <= start_line and e >= end_line and
+                #         last_defn.symbol != descriptor.rsplit('.', 1)[0]
+                #         and last_defn.kind == "template"):
+                #         continue
 
                 if kind == "method" and descriptor.count('.') >= 2 \
                     and implement_range and end_line <= implement_range[-1] \
@@ -457,17 +512,21 @@ def build_nodes_and_relationship(scip_path: str, root: str, debug: bool = False)
 
                 # relationships: implementing interface
                 if kind == "interface":
-                    if "." not in descriptor:
-                        continue
-                    parent_sym, iface_sym = descriptor.rsplit(".", 1)
-                    if iface_sym in interfaces:
-                        interfaces[iface_sym].add(parent_sym)
-                    else:
-                        interfaces[iface_sym] = {parent_sym}
+                    if "." in descriptor:
+                        parent_sym, iface_sym = descriptor.rsplit(".", 1)
+                        if iface_sym in interfaces:
+                            interfaces[iface_sym].add(parent_sym)
+                        else:
+                            interfaces[iface_sym] = {parent_sym}
                     continue
 
+                if kind == "struct":
+                    if descriptor.endswith("_interface_t"):
+                        kind = "interface_struct"
+                        descriptor = descriptor.rsplit('.', 1)[-1][:-len("_interface_t")]
+
                 if kind == "implement":
-                    if descriptor.count('.') >= 2:
+                    if '.' in descriptor:
                         parent_sym, iface_sym = descriptor.rsplit('.', 1)
                         if parent_sym and iface_sym and parent_sym in seen_definitions:
                             pdef = seen_definitions[parent_sym]
@@ -483,11 +542,6 @@ def build_nodes_and_relationship(scip_path: str, root: str, debug: bool = False)
 
                 if descriptor in seen_definitions:
                     defn = seen_definitions[descriptor]
-                    defn.locations.append((
-                        doc.relative_path,
-                        start_line,
-                        end_line
-                    ))
                     defn.code.append(code_str)
                     continue
 
@@ -496,13 +550,13 @@ def build_nodes_and_relationship(scip_path: str, root: str, debug: bool = False)
                     parent = descriptor.rsplit(".", 1)[0]
                 defn = SymbolLocation(
                     symbol=descriptor,
-                    kind=kind,
+                    kind="interface" if kind=="interface_struct" else kind,
                     parent=parent,
-                    locations=[(
+                    locations=(
                         doc.relative_path,
                         start_line,
                         end_line
-                    )],
+                    ),
                     extends=set(_extends),
                     code=[code_str]
                 )
@@ -510,9 +564,12 @@ def build_nodes_and_relationship(scip_path: str, root: str, debug: bool = False)
                 rec.definitions.append(defn)
                 if kind == "device":
                     device_node = defn
+                if kind == "interface_struct":
+                    seen_interfaces[descriptor] = defn
 
             elif occ.symbol_roles & IMPORT_DEFINITION:
-                ipath = convert_path(descriptor)
+                p = occ.symbol.split(" ", 4)[-1] if " " in occ.symbol else occ.symbol
+                ipath = convert_path(p)
                 imports.add((ipath, start_line, end_line))
 
             else:
@@ -521,19 +578,11 @@ def build_nodes_and_relationship(scip_path: str, root: str, debug: bool = False)
                 last_defn = rec.definitions[-1]
                 if occ.symbol not in method_symbol_infors or last_defn.kind != "method":
                     continue
-                _, m_start, m_end = last_defn.locations[-1]
+                _, m_start, m_end = last_defn.locations
                 if m_start <= start_line and end_line <= m_end:
                     # Find the innermost definition whose enclosing_range contains ref_line.
                     if last_defn.symbol != descriptor:
-                        rec.references.append(
-                            Relationship(
-                                kind="function_call",
-                                caller=last_defn.symbol,
-                                callee=descriptor,
-                                line=start_line,
-                                end_line=end_line
-                            )
-                        )
+                        pending_function_calls.add((doc.relative_path, last_defn.symbol, descriptor, start_line, end_line))
 
         for ipath, start_line, end_line in imports:
             rec.references.append(
@@ -541,10 +590,24 @@ def build_nodes_and_relationship(scip_path: str, root: str, debug: bool = False)
                     kind="imports",
                     caller=doc.relative_path,
                     callee=ipath,
+                    caller_file=doc.relative_path,
+                    callee_file=ipath,
                     line=start_line,
                     end_line=end_line
                 )
             )
+
+        if not device_node and Path(doc.relative_path) == Path(device_file):
+            device_node = SymbolLocation(
+                    symbol=device_name,
+                    kind="device",
+                    parent=None,
+                    locations=(doc.relative_path, 0, 0),
+                    extends=set(),
+                    code=[],
+                )
+            rec.definitions.append(device_node)
+            seen_definitions[device_name] = device_node
 
     # Merge codes from multiple files
     for defn in seen_definitions.values():
@@ -552,12 +615,29 @@ def build_nodes_and_relationship(scip_path: str, root: str, debug: bool = False)
             code = "\n".join(defn.code)
             defn.code = [code]
 
+    # Function call relationships (caller method → callee method)
+    for doc_path, caller_sym, callee_sym, line, end_line in pending_function_calls:
+        if callee_sym not in seen_definitions:
+            continue
+        rec = get_record_for_path(records, doc_path)
+        rec.references.append(
+            Relationship(
+                kind="function_call",
+                caller=caller_sym,
+                callee=callee_sym,
+                caller_file=doc_path,
+                callee_file=seen_definitions[callee_sym].locations[0],
+                line=line,
+                end_line=end_line
+            )
+        )
+
     # Device -- contains --> bank / direct port / connect / event children
     # Walk seen_definitions for symbols that:
     #   1. are a direct child of the device (exactly one "." and prefix == device_name)
     #   2. have a kind that represents a top-level device component
     if device_node:
-        device_rec = get_record_for_path(records, device_node.locations[-1][0])
+        device_rec = get_record_for_path(records, device_node.locations[0])
         device_name = device_node.symbol
         _direct_child_kinds = {"bank", "port", "connect", "event", "method", "group"}
         for defn in seen_definitions.values():
@@ -565,34 +645,38 @@ def build_nodes_and_relationship(scip_path: str, root: str, debug: bool = False)
                 continue
             sym = defn.symbol
             # Must start with "<device_name>." and have exactly one dot
-            if not defn.parent or defn.parent != device_name:
-                continue
-            device_rec.references.append(
-                Relationship(
-                    kind="contains",
-                    caller=device_name,
-                    callee=sym,
-                    line=0,
-                    end_line=0,
+            if not defn.parent:
+                device_rec.references.append(
+                    Relationship(
+                        kind="contains",
+                        caller=device_name,
+                        callee=sym,
+                        caller_file="",
+                        callee_file=defn.locations[0],
+                        line=0,
+                        end_line=0,
+                    )
                 )
-            )
 
     for defn in seen_definitions.values():
         # bank -- contains --> register, register -- contains --> field
         if defn.parent and defn.parent in seen_definitions:
-            rec = get_record_for_path(records, defn.locations[-1][0])
+            rec = get_record_for_path(records, defn.locations[0])
+            parent_defn =seen_definitions[defn.parent]
             rec.references.append(
                 Relationship(
                     kind="contains",
                     caller=defn.parent,
                     callee=defn.symbol,
+                    caller_file=parent_defn.locations[0] if parent_defn.kind!="device" else "",
+                    callee_file=defn.locations[0],
                     line=0,
                     end_line=0
                 )
             )
         # --> is_template relationship
         if defn.extends:
-            rec = get_record_for_path(records, defn.locations[-1][0])
+            rec = get_record_for_path(records, defn.locations[0])
             for ext in defn.extends:
                 if ext in seen_definitions:
                     rec.references.append(
@@ -600,6 +684,8 @@ def build_nodes_and_relationship(scip_path: str, root: str, debug: bool = False)
                             kind="extends" if defn.kind=="template" else "implements",
                             caller=defn.symbol,
                             callee=ext,
+                            caller_file=seen_definitions[defn.symbol].locations[0] if defn.kind!="device" else "",
+                            callee_file=seen_definitions[ext].locations[0],
                             line=0,
                             end_line=0
                         )
@@ -611,23 +697,30 @@ def build_nodes_and_relationship(scip_path: str, root: str, debug: bool = False)
             if con in seen_definitions:
                 defn = seen_definitions[con]
                 if defn.kind in ("connect", "port"):
-                    rec = get_record_for_path(records, defn.locations[0][0])
+                    rec = get_record_for_path(records, defn.locations[0])
+                    iface_defn = seen_interfaces[iface] if iface in seen_interfaces else None
                     rec.references.append(
                         Relationship(
                             kind="references" if defn.kind=="connect" else "implements",
                             caller=con,
-                            callee=iface
+                            callee=iface,
+                            caller_file=defn.locations[0],
+                            callee_file=iface_defn.locations[0] if iface_defn else "",
+                            line=0,
+                            end_line=0
                         )
                     )
                     used_iface.add(iface)
 
     for iface in used_iface:
+        if iface in seen_interfaces:
+            continue
         records[0].definitions.append(
             SymbolLocation(
                 symbol=iface,
                 kind="interface",
                 parent=None,
-                locations=[("", 0, 0)],
+                locations=("", 0, 0),
                 extends=set(),
                 code=[],
             )
@@ -652,16 +745,19 @@ def build_nodes_and_relationship(scip_path: str, root: str, debug: bool = False)
             for kind, def_list in defs.items():
                 _p(f"  Definitions ({kind}, {len(def_list)}):")
                 for d in def_list:
-                    d_path, d_start, d_end = d.locations[-1] if d.locations else ("", -1, -1)
-                    _p(f"    [{d.kind:<13}] {d.symbol}"
+                    d_path, d_start, d_end = d.locations if d.locations else ("", -1, -1)
+                    symbol = d.symbol if d.kind == "device" else f"{d_path}:{d.symbol}" if d_path else d.symbol
+                    _p(f"    [{d.kind:<13}] {symbol}"
                        f"  ({d_path}:{d_start + 1}-{d_end + 1})"
                        f"  parent={d.parent}, has_code={bool(d.code)}")
 
             for kind, ref_list in refs.items():
                 _p(f"  References ({kind}, {len(ref_list)}):")
                 for ref in ref_list:
-                    _p(f"    [{ref.kind:<13}] {ref.callee}"
-                       f"  (line {ref.line + 1})  caller={ref.caller!r}")
+                    caller = f"{ref.caller_file}:{ref.caller}" if ref.caller_file else ref.caller
+                    callee = f"{ref.callee_file}:{ref.callee}" if ref.callee_file else ref.callee
+                    _p(f"    [{ref.kind:<13}] {caller} -> {callee}"
+                       f"  (line {ref.line + 1})")
 
         out_path = "./scip_dml.out"
         with open(out_path, "w") as _f:
@@ -688,14 +784,19 @@ def main():
     args = parser.parse_args()
 
     # Generate SCIP index
-    scip_path = gen_scip(args.device, args.platform, args.root, args.output)
+    device_name, scip_output = gen_scip(args.device, args.platform, args.root, args.output)
 
     print("\n" + "=" * 60)
     print("Building nodes and relationships...")
     print("=" * 60 + "\n")
 
     # Build nodes and relationships
-    tags = build_nodes_and_relationship(scip_path, args.root, debug=args.debug)
+    device_file = Path(args.root) / args.platform / args.device
+    tags = build_nodes_and_relationship(device_name,
+                                        device_file.relative_to(args.root),
+                                        scip_output,
+                                        args.root,
+                                        debug=args.debug)
 
     print(f"\nTotal document records: {len(tags)}")
     total_defs = sum(len(doc.definitions) for doc in tags)

@@ -236,7 +236,7 @@ jobs:
           }
           echo "API is healthy."
 
-          uv run pytest tests/integration-tests/scip_dml/test_scip_dml.py \
+          uv run pytest tests/integration-tests/scip-dml/test_scip_dml.py \
             -v -s \
             --tb=short \
             --junitxml=test-results/junit-int-scip-dml.xml

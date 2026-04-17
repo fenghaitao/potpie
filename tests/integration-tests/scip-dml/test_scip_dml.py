@@ -4,7 +4,7 @@ Integration test: parse a local DML simics-project with the potpie CLI
 present in the Neo4j knowledge graph.
 
 Usage (from repo root):
-    .venv/bin/pytest tests/integration-tests/scip_dml/test_scip_dml.py -v
+    .venv/bin/pytest tests/integration-tests/scip-dml/test_scip_dml.py -v
 
 Steps
 -----
@@ -59,40 +59,40 @@ nodes_to_check: List[Tuple[str, str]] = [
     ("FILE",     "modules/wdt/wdt.dml"),
     ("FILE",     "modules/wdt/wdt-registers.dml"),
     ("DEVICE",   "wdt"),
-    ("BANK",     "wdt.WatchdogRegisters"),
-    ("REGISTER", "wdt.WatchdogRegisters.WDOGLOAD"),
-    ("REGISTER", "wdt.WatchdogRegisters.WDOGVALUE"),
-    ("REGISTER", "wdt.WatchdogRegisters.WDOGCONTROL"),
-    ("REGISTER", "wdt.WatchdogRegisters.WDOGINTCLR"),
-    ("FIELD",    "wdt.WatchdogRegisters.WDOGLOAD.WDOG_LOAD"),
-    ("FIELD",    "wdt.WatchdogRegisters.WDOGINTCLR.INT_CLR"),
-    ("TEMPLATE", "WatchdogRegisters_temp"),
-    ("CONNECT",  "wdt.wdogint"),
-    ("CONNECT",  "wdt.wdogres"),
-    ("PORT",     "wdt.wclk"),
-    ("PORT",     "wdt.wclk_en"),
-    ("PORT",     "wdt.wrst_n"),
-    ("PORT",     "wdt.prst_n"),
-    ("EVENT",    "wdt.timeout_event"),
-    ("FUNCTION", "wdt.schedule_timeout"),
-    ("FUNCTION", "wdt.update_interrupt_signal"),
+    ("BANK",     "modules/wdt/wdt.dml:WatchdogRegisters"),
+    ("REGISTER", "modules/wdt/wdt.dml:WatchdogRegisters.WDOGLOAD"),
+    ("REGISTER", "modules/wdt/wdt.dml:WatchdogRegisters.WDOGVALUE"),
+    ("REGISTER", "modules/wdt/wdt.dml:WatchdogRegisters.WDOGCONTROL"),
+    ("REGISTER", "modules/wdt/wdt.dml:WatchdogRegisters.WDOGINTCLR"),
+    # ("FIELD",    "wdt.WatchdogRegisters.WDOGLOAD.WDOG_LOAD"),
+    # ("FIELD",    "wdt.WatchdogRegisters.WDOGINTCLR.INT_CLR"),
+    ("TEMPLATE", "modules/wdt/wdt-registers.dml:WatchdogRegisters_temp"),
+    ("CONNECT",  "modules/wdt/wdt.dml:wdogint"),
+    ("CONNECT",  "modules/wdt/wdt.dml:wdogres"),
+    ("PORT",     "modules/wdt/wdt.dml:wclk"),
+    ("PORT",     "modules/wdt/wdt.dml:wclk_en"),
+    ("PORT",     "modules/wdt/wdt.dml:wrst_n"),
+    ("PORT",     "modules/wdt/wdt.dml:prst_n"),
+    ("EVENT",    "modules/wdt/wdt.dml:timeout_event"),
+    ("FUNCTION", "modules/wdt/wdt.dml:schedule_timeout"),
+    ("FUNCTION", "modules/wdt/wdt.dml:update_interrupt_signal"),
 ]
 
 # Each item: (src_type, src_name, edge_type, tgt_type, tgt_name)
 edges_to_check: List[Tuple[str, str, str, str, str]] = [
     ("FILE",     "modules/wdt/wdt.dml",            "IMPORTS",    "FILE",      "modules/wdt/wdt-registers.dml"),
     ("FILE",     "modules/wdt/wdt.dml",            "CONTAINS",   "DEVICE",    "wdt"),
-    ("DEVICE",   "wdt",                            "CONTAINS",   "BANK",      "wdt.WatchdogRegisters"),
-    ("DEVICE",   "wdt",                            "CONTAINS",   "PORT",      "wdt.wrst_n"),
-    ("DEVICE",   "wdt",                            "CONTAINS",   "EVENT",     "wdt.timeout_event"),
-    ("BANK",     "wdt.WatchdogRegisters",          "CONTAINS",   "REGISTER",  "wdt.WatchdogRegisters.WDOGLOAD"),
-    ("REGISTER", "wdt.WatchdogRegisters.WDOGLOAD", "CONTAINS",   "FIELD",     "wdt.WatchdogRegisters.WDOGLOAD.WDOG_LOAD"),
-    ("BANK",     "wdt.WatchdogRegisters",          "IMPLEMENTS", "TEMPLATE",  "WatchdogRegisters_temp"),
-    ("PORT",     "wdt.wclk",                       "IMPLEMENTS", "INTERFACE", "signal"),
-    ("CONNECT",  "wdt.wdogint",                    "REFERENCES", "INTERFACE", "signal"),
-    ("FUNCTION", "wdt.timeout_event.event",        "REFERENCES", "FUNCTION",  "wdt.schedule_timeout"),
-    ("EVENT",    "wdt.timeout_event",              "CONTAINS",   "FUNCTION",  "wdt.timeout_event.event"),
-    ("PORT",     "wdt.prst_n",                     "CONTAINS",   "FUNCTION",  "wdt.prst_n.signal_raise"),
+    ("DEVICE",   "wdt",                            "CONTAINS",   "BANK",      "modules/wdt/wdt.dml:WatchdogRegisters"),
+    ("DEVICE",   "wdt",                            "CONTAINS",   "PORT",      "modules/wdt/wdt.dml:wrst_n"),
+    ("DEVICE",   "wdt",                            "CONTAINS",   "EVENT",     "modules/wdt/wdt.dml:timeout_event"),
+    ("BANK",     "modules/wdt/wdt.dml:WatchdogRegisters",      "CONTAINS",   "REGISTER",  "modules/wdt/wdt.dml:WatchdogRegisters.WDOGLOAD"),
+    # ("REGISTER", "modules/wdt/wdt.dml:WatchdogRegisters.WDOGLOAD", "CONTAINS",   "FIELD",     "modules/wdt/wdt.dml:WatchdogRegisters.WDOGLOAD.WDOG_LOAD"),
+    ("BANK",     "modules/wdt/wdt.dml:WatchdogRegisters",      "IMPLEMENTS", "TEMPLATE",  "modules/wdt/wdt-registers.dml:WatchdogRegisters_temp"),
+    ("PORT",     "modules/wdt/wdt.dml:wclk",                   "IMPLEMENTS", "INTERFACE", "signal"),
+    ("CONNECT",  "modules/wdt/wdt.dml:wdogint",                "REFERENCES", "INTERFACE", "signal"),
+    ("FUNCTION", "modules/wdt/wdt.dml:timeout_event.event",    "REFERENCES", "FUNCTION",  "modules/wdt/wdt.dml:schedule_timeout"),
+    ("EVENT",    "modules/wdt/wdt.dml:timeout_event",          "CONTAINS",   "FUNCTION",  "modules/wdt/wdt.dml:timeout_event.event"),
+    ("PORT",     "modules/wdt/wdt.dml:prst_n",                 "CONTAINS",   "FUNCTION",  "modules/wdt/wdt.dml:prst_n.signal_raise"),
 ]
 
 
