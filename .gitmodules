@@ -1,7 +1,7 @@
 [submodule "potpie-ui"]
 	path = potpie-ui
 	url = https://github.com/intel-sandbox/potpie-ui
-
+	branch = main
 [submodule "singularity/singularity-compose"]
 	path = singularity/singularity-compose
 	url = https://github.com/fenghaitao/singularity-compose

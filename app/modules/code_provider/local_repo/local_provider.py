@@ -257,10 +257,20 @@ class LocalProvider(ICodeProvider):
                 "children": [...]  # For directories
             }]
         """
-        self._get_repo(repo_name)
         repo_path = os.path.abspath(
             os.path.expanduser(repo_name or self.default_repo_path)
         )
+
+        # Validate the path exists; skip git check for plain directories
+        if not os.path.isdir(repo_path):
+            raise FileNotFoundError(f"Local repository at {repo_path} not found")
+
+        try:
+            self._get_repo(repo_name)
+        except ValueError:
+            # Path is a valid directory but not a git repo (e.g. a parsed subdirectory).
+            # File-structure traversal doesn't require git, so continue.
+            pass
 
         # Get gitignore spec
         gitignore_spec = self._get_gitignore_spec(repo_path)

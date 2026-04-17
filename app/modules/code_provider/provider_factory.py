@@ -479,7 +479,11 @@ class CodeProviderFactory:
     @staticmethod
     def _resolve_local_repo_path(repo_name: Optional[str]) -> Optional[str]:
         """
-        Resolve repo_name to a local repository path if it points to a git directory.
+        Resolve repo_name to a local repository path if it points to a local directory.
+
+        Accepts any existing directory when an absolute path is given (e.g. a
+        subdirectory of a git repo that was parsed directly). For relative paths
+        the directory must still contain a .git marker to avoid false positives.
 
         Returns:
             Absolute path to the repository or None if not local.
@@ -491,6 +495,22 @@ class CodeProviderFactory:
 
         if not os.path.isdir(expanded_path):
             return None
+
+        # For absolute paths, try to resolve to the containing git root.
+        # Fall back to the directory itself for non-git directories (e.g.
+        # parsed subdirectories used by the wiki or other local tooling).
+        if os.path.isabs(repo_name):
+            try:
+                from git import Repo as _GitRepo
+
+                git_root = _GitRepo(
+                    expanded_path, search_parent_directories=True,
+                ).working_tree_dir
+                if git_root:
+                    return os.path.abspath(git_root)
+            except Exception:
+                pass
+            return expanded_path
 
         git_dir = os.path.join(expanded_path, ".git")
         if os.path.isdir(git_dir) or os.path.isfile(git_dir):

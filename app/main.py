@@ -52,6 +52,7 @@ from app.modules.users.user_service import UserService
 from app.modules.utils.firebase_setup import FirebaseSetup
 from app.modules.utils.logger import configure_logging, setup_logger
 from app.modules.utils.logging_middleware import LoggingContextMiddleware
+from app.modules.wiki.wiki_router import router as wiki_router
 
 configure_logging()
 logger = setup_logger(__name__)
@@ -200,6 +201,7 @@ class MainApp:
             secret_manager_router, prefix="/api/v1", tags=["Secret Manager"]
         )
         self.app.include_router(media_router, prefix="/api/v1", tags=["Media"])
+        self.app.include_router(wiki_router, prefix="/api/v1", tags=["Wiki"])
         self.app.include_router(
             integrations_router, prefix="/api/v1", tags=["Integrations"]
         )
