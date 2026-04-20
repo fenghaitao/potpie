@@ -283,46 +283,46 @@ def _run_workflow(potpie_cli_runner, simics_project_dir: Path) -> None:
             + "\n".join(failures)
         )
 
-        # ------------------------------------------------------------------
-        # Step 4: Verify register count via pydantic-deep nl-query
-        # ------------------------------------------------------------------
-        print(f"[{_ts()}] Step 4: Verifying register count via pydantic-deep nl-query")
-        nl_query = f"use nl_query tool to get how many registers in graph"
-        deep_timeout_seconds = 120
-        deep_cmd = [str(_ROOT / ".venv/bin/pydantic-deep"), "--logfire", "run", nl_query, "--project-id", project_id, "-f", "json", "--lean"]
-        print(f'[{_ts()}] Running command: {str(_ROOT / ".venv/bin/pydantic-deep")} --logfire run "{nl_query}" --project-id {project_id} -f json --lean')
-        try:
-            deep_result = subprocess.run(
-                deep_cmd,
-                capture_output=True,
-                text=True,
-                cwd=str(_ROOT),
-                timeout=deep_timeout_seconds,
-            )
-        except subprocess.TimeoutExpired as exc:
-            pytest.fail(
-                f"pydantic-deep run timed out after {deep_timeout_seconds} seconds while "
-                f"verifying register count for project {project_id}.\n"
-                f"  query: {nl_query}\n"
-                f"  partial stdout: {exc.stdout!r}\n"
-                f"  partial stderr: {exc.stderr!r}"
-            )
-        print(f"[{_ts()}] pydantic-deep exit code: {deep_result.returncode}")
-        if deep_result.stdout:
-            print(f"[{_ts()}] pydantic-deep stdout:\n{deep_result.stdout}")
-        if deep_result.stderr:
-            print(f"[{_ts()}] pydantic-deep stderr:\n{deep_result.stderr}")
-        assert deep_result.returncode == 0, (
-            f"pydantic-deep run failed (exit {deep_result.returncode}):\n"
-            f"{deep_result.stderr}"
-        )
+        # # ------------------------------------------------------------------
+        # # Step 4: Verify register count via pydantic-deep nl-query
+        # # ------------------------------------------------------------------
+        # print(f"[{_ts()}] Step 4: Verifying register count via pydantic-deep nl-query")
+        # nl_query = f"use nl_query tool to get how many registers in graph"
+        # deep_timeout_seconds = 120
+        # deep_cmd = [str(_ROOT / ".venv/bin/pydantic-deep"), "--logfire", "run", nl_query, "--project-id", project_id, "-f", "json", "--lean"]
+        # print(f'[{_ts()}] Running command: {str(_ROOT / ".venv/bin/pydantic-deep")} --logfire run "{nl_query}" --project-id {project_id} -f json --lean')
+        # try:
+        #     deep_result = subprocess.run(
+        #         deep_cmd,
+        #         capture_output=True,
+        #         text=True,
+        #         cwd=str(_ROOT),
+        #         timeout=deep_timeout_seconds,
+        #     )
+        # except subprocess.TimeoutExpired as exc:
+        #     pytest.fail(
+        #         f"pydantic-deep run timed out after {deep_timeout_seconds} seconds while "
+        #         f"verifying register count for project {project_id}.\n"
+        #         f"  query: {nl_query}\n"
+        #         f"  partial stdout: {exc.stdout!r}\n"
+        #         f"  partial stderr: {exc.stderr!r}"
+        #     )
+        # print(f"[{_ts()}] pydantic-deep exit code: {deep_result.returncode}")
+        # if deep_result.stdout:
+        #     print(f"[{_ts()}] pydantic-deep stdout:\n{deep_result.stdout}")
+        # if deep_result.stderr:
+        #     print(f"[{_ts()}] pydantic-deep stderr:\n{deep_result.stderr}")
+        # assert deep_result.returncode == 0, (
+        #     f"pydantic-deep run failed (exit {deep_result.returncode}):\n"
+        #     f"{deep_result.stderr}"
+        # )
 
-        assert "21 registers" in deep_result.stdout, (
-            f"Expected string not found in pydantic-deep output.\n"
-            f"  expected: 21 registers\n"
-            f"  full stdout: {deep_result.stdout!r}"
-        )
-        print(f"[{_ts()}] Register count verified: project {project_id} contains 21 registers.")
+        # assert "21 registers" in deep_result.stdout, (
+        #     f"Expected string not found in pydantic-deep output.\n"
+        #     f"  expected: 21 registers\n"
+        #     f"  full stdout: {deep_result.stdout!r}"
+        # )
+        # print(f"[{_ts()}] Register count verified: project {project_id} contains 21 registers.")
 
     finally:
         checker.close()

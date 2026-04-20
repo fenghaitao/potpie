@@ -60,6 +60,7 @@ jobs:
 
       - name: Checkout submodules
         run: |
+          git submodule sync --recursive
           git submodule update --init --recursive
 
       - name: Clear logfire sessions

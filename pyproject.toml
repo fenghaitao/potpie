@@ -56,7 +56,6 @@ dependencies = [
     # which breaks instructor's `from mistralai import Mistral` import.
     # instructor uses mistralai v1 API; upgrade instructor when it supports v2.
     "pydantic-ai-slim[anthropic,openai,google,groq,cohere,bedrock,vertexai,logfire,mcp,evals,cli]>=1.77.0",
-    "pydantic-deep[cli]",
     "pydantic-ai-skills>=0.5.1",
     "pydantic-ai-todo>=0.1.6",
     "github-copilot-sdk==0.2.0",
@@ -96,8 +95,6 @@ dependencies = [
 potpie-cli = "potpie_cli:cli"
 
 [tool.uv.sources]
-pydantic-deep = { path = "pydantic-deepagents", editable = true }
-subagents-pydantic-ai = { path = "pydantic-deepagents/subagents-pydantic-ai", editable = true }
 tree-sitter-dml = { git = "https://github.com/wangli-ustc/tree-sitter-dml.git"}
 
 [tool.uv]

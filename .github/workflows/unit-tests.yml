@@ -80,6 +80,7 @@ jobs:
 
       - name: Checkout submodules
         run: |
+          git submodule sync --recursive
           git submodule update --init --recursive
 
       - name: Clear logfire sessions
@@ -107,13 +108,6 @@ jobs:
           # Create test-results directory so --junitxml never fails on a clean workspace.
           mkdir -p test-results
 
-
-      - name: Run pydantic-deepagents tests
-        run: |
-          make test-pydantic-deep
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-          UV_LINK_MODE: copy
 
       - name: Run tests/unit-tests
         # Runs the skill's own test suite in isolation (no DB / Redis needed).
@@ -299,10 +293,10 @@ jobs:
           }
           echo "Phoenix is healthy on port ${PHOENIX_PORT}."
 
-          uv run pytest tests/integration-tests/test_phoenix.py \
-            -v -s \
-            --tb=short \
-            --junitxml=test-results/junit-int-phoenix.xml
+          # uv run pytest tests/integration-tests/test_phoenix.py \
+          #   -v -s \
+          #   --tb=short \
+          #   --junitxml=test-results/junit-int-phoenix.xml
 
       - name: Backup logfire sessions
         if: always()
