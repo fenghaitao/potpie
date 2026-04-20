@@ -31,9 +31,6 @@ dependencies = [
     "gunicorn>=23.0.0",
     "httpx[socks]>=0.28.1",
     "instructor>=1.13.0",
-    # pydantic-ai → pydantic-ai-slim[mistral] allows mistralai 2.x; instructor still does
-    # `from mistralai import Mistral`, which mistralai 2.x removed (namespace layout). Cap matches
-    # instructor's mistral extra: mistralai>=1.5.1,<2.
     "mistralai>=1.5.1,<2.0.0",
     "pandas>=2.0.0",
     "jiter>=0.11.1",
@@ -55,7 +52,10 @@ dependencies = [
     "protobuf>=6.33.5",
     "grpcio-tools>=1.62.0",
     "psycopg-binary>=3.2.12",
-    "pydantic-ai>=1.56.0",
+    # Use pydantic-ai-slim without the mistral extra to avoid mistralai>=2.0.0
+    # which breaks instructor's `from mistralai import Mistral` import.
+    # instructor uses mistralai v1 API; upgrade instructor when it supports v2.
+    "pydantic-ai-slim[anthropic,openai,google,groq,cohere,bedrock,vertexai,logfire,mcp,evals,cli]>=1.77.0",
     "pydantic-deep[cli]",
     "pydantic-ai-skills>=0.5.1",
     "pydantic-ai-todo>=0.1.6",
@@ -81,7 +81,7 @@ dependencies = [
     "transformers>=4.57.1",
     "tree-sitter>=0.20.4",
     "tree-sitter-dml",
-    "tree-sitter-language-pack>=0.13.0",
+    "tree-sitter-language-pack==0.13.0",
     "datasets>=2.14",
     "ragas>=0.2",
     "langchain-openai>=0.1",
