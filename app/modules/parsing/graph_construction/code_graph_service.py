@@ -144,7 +144,8 @@ class CodeGraphService:
 
                     # Add specific type label if it's a valid type
                     if node_type in ["FILE", "CLASS", "FUNCTION", "INTERFACE", \
-                                     "TEMPLATE", "BANK", "REGISTER", "EVENT"]:
+                                     "TEMPLATE", "BANK", "REGISTER", "EVENT", \
+                                     "DEVICE", "PORT", "CONNECT", "FIELD", "GROUP"]:
                         labels.append(node_type)
 
                     # Prepare node data

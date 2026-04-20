@@ -39,6 +39,10 @@ lint: ## Lint pydantic-deepagents code
 format: ## Format pydantic-deepagents code
 	$(MAKE) -C pydantic-deepagents format
 
+.PHONY: build-dls
+build-dls:
+	CARGO=$$(which cargo) && cd dml-language-server && PATH="$$(dirname $$CARGO):$$PATH" cargo build --release --manifest-path ./Cargo.toml
+
 .PHONY: help
 help: ## Show this help
 	@echo "Usage: make [recipe]"

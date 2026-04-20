@@ -250,6 +250,10 @@ jobs:
           }
           echo "API is healthy."
 
+          make build-dls
+          (cd tests/integration-tests/scip-dml/simics-project && \
+            /nfs/site/disks/ssg_stc_simics_base-packages-release/simics-7/1000/7.79.0/bin/project-setup \
+            --ignore-existing-files .)
           uv run pytest tests/integration-tests/scip-dml/test_scip_dml.py \
             -v -s \
             --tb=short \

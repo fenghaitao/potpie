@@ -19,8 +19,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
-import shutil
 import subprocess
 from datetime import datetime
 from pathlib import Path
@@ -44,11 +42,6 @@ def _ts() -> str:
 
 _ROOT = Path(__file__).resolve().parents[3]          # repo root
 _SIMICS_PROJECT = Path(__file__).parent / "simics-project"
-
-_PROJECT_SETUP = (
-    "/nfs/site/disks/ssg_stc_simics_base-packages-release"
-    "/simics-7/1000/7.79.0/bin/project-setup"
-)
 
 # ---------------------------------------------------------------------------
 # What to verify
@@ -175,83 +168,9 @@ def test_parse_repo_then_check_graph(potpie_cli_runner):
 
 def _run_workflow(potpie_cli_runner, simics_project_dir: Path) -> None:
     # ------------------------------------------------------------------
-    # Step 0: Prepare the Simics environment
+    # Step 0: Remove any pre-existing project entry for this repository
     # ------------------------------------------------------------------
-    print(f"[{_ts()}] Step 0: Running project-setup in {simics_project_dir}")
-    setup_result = subprocess.run(
-        [_PROJECT_SETUP, "--ignore-existing-files", "."],
-        capture_output=True,
-        text=True,
-        cwd=str(simics_project_dir),
-    )
-    if setup_result.stdout:
-        print(f"[{_ts()}] project-setup stdout:\n{setup_result.stdout}")
-    if setup_result.stderr:
-        print(f"[{_ts()}] project-setup stderr:\n{setup_result.stderr}")
-    assert setup_result.returncode == 0, (
-        f"project-setup failed (exit {setup_result.returncode}):\n{setup_result.stderr}"
-    )
-
-    # ------------------------------------------------------------------
-    # Step 0.1: Ensure cargo (Rust) is installed
-    # ------------------------------------------------------------------
-    print(f"[{_ts()}] Step 0.1: Checking for cargo")
-    cargo_bin = shutil.which("cargo")
-    if not cargo_bin:
-        print(f"[{_ts()}] cargo not found — installing Rust toolchain via rustup")
-        rustup_result = subprocess.run(
-            [
-                "sh", "-c",
-                "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs "
-                "| sh -s -- -y --default-toolchain stable --no-modify-path",
-            ],
-            capture_output=True,
-            text=True,
-        )
-        if rustup_result.stdout:
-            print(f"[{_ts()}] rustup stdout:\n{rustup_result.stdout}")
-        if rustup_result.stderr:
-            print(f"[{_ts()}] rustup stderr:\n{rustup_result.stderr}")
-        assert rustup_result.returncode == 0, (
-            f"rustup install failed (exit {rustup_result.returncode}):\n{rustup_result.stderr}"
-        )
-        # Add ~/.cargo/bin to PATH for subsequent subprocess calls in this test session
-        cargo_bin_dir = str(Path.home() / ".cargo" / "bin")
-        os.environ["PATH"] = cargo_bin_dir + os.pathsep + os.environ.get("PATH", "")
-        cargo_bin = shutil.which("cargo")
-        assert cargo_bin, (
-            f"cargo still not found after rustup install; "
-            f"expected it at {cargo_bin_dir}/cargo"
-        )
-        print(f"[{_ts()}] cargo installed at {cargo_bin}")
-    else:
-        print(f"[{_ts()}] cargo already available at {cargo_bin}")
-
-    # ------------------------------------------------------------------
-    # Step 0.2: Always rebuild dml-language-server (dfa + dls binaries)
-    # ------------------------------------------------------------------
-    _dls_root = _ROOT / "dml-language-server"
-    print(f"[{_ts()}] Step 0.2: Running cargo build --release in {_dls_root}")
-    cargo_build_result = subprocess.run(
-        ["cargo", "build", "--release", "--manifest-path", "./Cargo.toml"],
-        capture_output=True,
-        text=True,
-        cwd=str(_dls_root),
-    )
-    if cargo_build_result.stdout:
-        print(f"[{_ts()}] cargo build stdout:\n{cargo_build_result.stdout}")
-    if cargo_build_result.stderr:
-        print(f"[{_ts()}] cargo build stderr:\n{cargo_build_result.stderr}")
-    assert cargo_build_result.returncode == 0, (
-        f"cargo build --release failed (exit {cargo_build_result.returncode}):\n"
-        f"{cargo_build_result.stderr}"
-    )
-    print(f"[{_ts()}] cargo build completed successfully")
-
-    # ------------------------------------------------------------------
-    # Step 0.3: Remove any pre-existing project entry for this repository
-    # ------------------------------------------------------------------
-    print(f"[{_ts()}] Step 0.3: Checking for existing project entry")
+    print(f"[{_ts()}] Step 0: Checking for existing project entry")
     list_result = potpie_cli_runner("projects", "list", "--json", check=False)
     print(f"[{_ts()}] projects list exit code: {list_result.returncode}")
     if list_result.stdout:
