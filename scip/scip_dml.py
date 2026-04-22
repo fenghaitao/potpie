@@ -88,6 +88,7 @@ def prepare_dls_tools() -> Path:
             subprocess.run(
                 ["cargo", "build", "--release", "--manifest-path", "./Cargo.toml"],
                 check=True,
+                timeout=int(os.getenv("DML_CARGO_BUILD_TIMEOUT", "1800")),  # 30 min
             )
         if not dfa_bin.exists() or not dls_bin.exists():
             raise RuntimeError(
@@ -154,6 +155,8 @@ def prepare_compile_info(compile_info_path: Path, platform_path: Path) -> None:
         cmake_bin = "/usr/intel/pkgs/cmake/3.31.5/bin/cmake"
         import shutil as _shutil
         cmake_bin = _shutil.which("cmake") or cmake_bin
+        _CMAKE_CONFIGURE_TIMEOUT = int(os.getenv("DML_CMAKE_TIMEOUT", "300"))  # 5 min
+        _CMAKE_BUILD_TIMEOUT = int(os.getenv("DML_CMAKE_BUILD_TIMEOUT", "600"))  # 10 min
         with changing_folder(platform_path):
             result = subprocess.run(
                 [
@@ -162,6 +165,7 @@ def prepare_compile_info(compile_info_path: Path, platform_path: Path) -> None:
                     "-DCMAKE_EXPORT_COMPILE_COMMANDS=1",
                     "-Wno-dev",
                 ],
+                timeout=_CMAKE_CONFIGURE_TIMEOUT,
             )
             if result.returncode != 0:
                 raise RuntimeError(
@@ -170,6 +174,7 @@ def prepare_compile_info(compile_info_path: Path, platform_path: Path) -> None:
                 )
             result = subprocess.run(
                 [cmake_bin, "--build", "bt", "--target", "generate-dml-compile-commands"],
+                timeout=_CMAKE_BUILD_TIMEOUT,
             )
             if result.returncode != 0:
                 raise RuntimeError(
@@ -231,7 +236,8 @@ def gen_scip(
     print(f"SCIP output : {scip_out}")
 
     # ── STEP 3: run dfa ───────────────────────────────────────────────────────
-    print(f"Running {dfa} ......")
+    _DFA_TIMEOUT = int(os.getenv("DML_DFA_TIMEOUT", "600"))  # 10 min default
+    print(f"Running {dfa} (timeout={_DFA_TIMEOUT}s) ......")
     subprocess.run(
         [
             str(dfa),
@@ -242,6 +248,7 @@ def gen_scip(
             str(device_file),
         ],
         check=True,
+        timeout=_DFA_TIMEOUT,
     )
 
     print(f"SCIP index: {scip_out}")
