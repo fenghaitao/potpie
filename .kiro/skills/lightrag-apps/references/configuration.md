@@ -44,7 +44,7 @@ Works out of the box with GitHub Copilot:
 ### Supported Models
 
 - `github_copilot/gpt-4o` - Recommended, 128K context (default)
-- `github_copilot/gpt-4o-mini` - Faster, lower cost
+- `github_copilot/gpt-5-mini` - Faster, lower cost
 - `github_copilot/gpt-4` - Legacy, 8K context
 - `github_copilot/gpt-3.5-turbo` - Fast, basic tasks
 

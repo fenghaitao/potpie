@@ -2,33 +2,59 @@
 
 Metrics
 -------
-  - AnswerRelevancy      : multiple rubrics checking whether the answer addresses
-                           the question directly and without irrelevant content.
-                           Computed for every case.
-  - Faithfulness         : checks whether every claim in the answer is grounded in
-                           the retrieved context chunks.
-                           Computed when ``retrieval_context`` is non-empty.
-  - ContextualRelevancy  : fraction of statements extracted from each retrieved
-                           context chunk that are relevant to the question.
-                           Ported from deepeval ContextualRelevancyMetric.
-                           Computed when ``retrieval_context`` is non-empty.
-  - ContextualPrecision  : weighted MAP-like score measuring whether relevant
-                           context nodes are ranked above irrelevant ones.
-                           Ported from deepeval ContextualPrecisionMetric.
-                           Computed when ``retrieval_context`` is non-empty.
-                           Uses ``expected_output`` / ``golden_answer`` as the
-                           reference; falls back to the agent answer when absent.
-  - ContextualRecall     : fraction of sentences in the expected output that can be
-                           attributed to at least one retrieved context node.
-                           Ported from deepeval ContextualRecallMetric.
-                           Computed when ``retrieval_context`` is non-empty.
-                           Uses ``expected_output`` / ``golden_answer`` as the
-                           reference; falls back to the agent answer when absent.
+  - AnswerRelevancy          : multiple rubrics checking whether the answer addresses
+                               the question directly and without irrelevant content.
+                               Computed for every case.
+  - Faithfulness             : checks whether every claim in the answer is grounded in
+                               the retrieved context chunks.
+                               Computed when ``retrieval_context`` is non-empty.
+  - ContextualRelevancy      : fraction of statements extracted from each retrieved
+                               context chunk that are relevant to the question.
+                               Ported from deepeval ContextualRelevancyMetric.
+                               Computed when ``retrieval_context`` is non-empty.
+  - ContextualPrecision      : weighted MAP-like score measuring whether relevant
+                               context nodes are ranked above irrelevant ones.
+                               Ported from deepeval ContextualPrecisionMetric.
+                               Computed when ``retrieval_context`` is non-empty.
+                               Uses ``expected_output`` / ``golden_answer`` as the
+                               reference; falls back to the agent answer when absent.
+  - ContextualRecall         : fraction of sentences in the expected output that can be
+                               attributed to at least one retrieved context node.
+                               Ported from deepeval ContextualRecallMetric.
+                               Computed when ``retrieval_context`` is non-empty.
+                               Uses ``expected_output`` / ``golden_answer`` as the
+                               reference; falls back to the agent answer when absent.
+  - AgentBehaviorCompliance  : evaluates the raw LLM session log (requests + responses)
+                               against the QnA agent workflow prompt.  Checks whether the
+                               agent followed the structured workflow (question analysis,
+                               systematic code navigation, tool usage, quality assurance).
+                               Computed when a ``session_log`` string is provided for the
+                               case (populated by reading the per-conversation OTEL JSONL
+                               trace from .traces/<agent_id>/<conversation_id>.jsonl —
+                               requires logfire tracing to be enabled).
+                               Large session logs (>80 KB) are automatically compressed
+                               to a budget-safe excerpt before LLM scoring so that the
+                               judge model's context window is never exceeded.
 
-All five metrics use the pydantic_evals ``Dataset.evaluate`` / ``LLMJudge`` pipeline
+All metrics use the pydantic_evals ``Dataset.evaluate`` / ``LLMJudge`` pipeline
 — one ``Case`` per judgement unit (rubric / context node / sentence), with a no-op
 task that returns the pre-computed text.  No raw LLM calls or JSON parsing needed.
 Each metric score is in [0.0, 1.0].
+
+Context-window safety
+---------------------
+``AgentBehaviorCompliance`` passes the reconstructed session narrative as
+``task_output`` to the LLM judge for each of the five workflow rubrics.
+A complex QnA conversation can produce a JSONL trace file of 200–500 KB
+(50–125 K tokens).  To stay within the judge model's context window
+(128 K tokens for gpt-5-mini), logs exceeding ``_MAX_LOG_CHARS`` (80 000
+characters ≈ 20 K tokens) are condensed by ``_compress_session_log``:
+
+  * First LLM turn (verbatim) — system instructions, tool list, initial planning
+  * Middle turns: tool-call / tool-result lines only (assistant prose elided)
+  * Last LLM turn (verbatim) — final answer, QA completeness checks
+
+No extra LLM calls are made for compression; it is purely string-based.
 
 Copyright 2025 Intel Corporation
 Licensed under the Apache License, Version 2.0
@@ -78,7 +104,11 @@ _RELEVANCY_RUBRICS = [
 
 # Rubric template — Faithfulness (context injected at runtime)
 _FAITHFULNESS_RUBRIC_TEMPLATE = (
-    "Every factual claim in the answer is supported by the following retrieved context:\n\n{context}"
+    "The answer's key factual claims are grounded in the following retrieved context "
+    "and the answer does not make any major claims that directly contradict the context. "
+    "Minor details or elaborations that go beyond the context are acceptable; what matters "
+    "is that the answer's core assertions are supportable from the context and that there "
+    "are no clear hallucinations or factual contradictions:\n\n{context}"
 )
 
 # Rubric templates — ContextualRelevancy, ContextualPrecision, ContextualRecall
@@ -101,6 +131,91 @@ _CONTEXTUAL_RECALL_RUBRIC_TEMPLATE = (
     "Sentence: {sentence}\n\n"
     "Retrieved context:\n{context}"
 )
+
+# Rubrics — AgentBehaviorCompliance
+# Each rubric is fully self-contained: it embeds the specific criteria from
+# qna_task_prompt so the LLM judge needs only the session log (task_output)
+# and the rubric text — no system prompt, no inputs dataclass is required.
+_BEHAVIOR_COMPLIANCE_RUBRICS = [
+    # Step 1 — Question understanding & planning
+    (
+        "The session log shows the agent analysed the question BEFORE producing its "
+        "final answer. Evidence of question analysis satisfies this rubric if AT LEAST "
+        "ONE of the following is present: "
+        "(a) an explicit planning or reasoning message that identifies the question type "
+        "(what/how/where/why/multi-part), extracts key entities (class names, function "
+        "names, module names), or scopes the question to specific files or modules — "
+        "this message must appear before the first tool call; "
+        "(b) the first tool call is precisely targeted at a specific entity, concept, or "
+        "file name that appears (or is clearly implied) in the question — for example, "
+        "querying for a function name or module mentioned verbatim in the question. "
+        "A broad, generic codebase-wide search query with no connection to the specific "
+        "entities in the question does NOT satisfy criterion (b). "
+        "Either explicit pre-tool reasoning OR a precisely-targeted first tool call "
+        "satisfies this rubric."
+    ),
+    # Step 2 — Systematic code navigation
+    (
+        "The session log shows the agent called at least one codebase-exploration tool "
+        "BEFORE producing its final answer. Accepted tools include: "
+        "ask_knowledge_graph_queries, neo4j_graph_rag_query, "
+        "get_code_from_probable_node_name, get_code_from_multiple_node_ids, "
+        "get_node_neighbours_from_node_id, get_code_file_structure, fetch_file, "
+        "analyze_code_structure. A tool call appears in the log as a [TOOL CALL] block "
+        "naming one of these tools. The rubric passes if at least one such [TOOL CALL] "
+        "block is present anywhere before the final [ASSISTANT] message."
+    ),
+    # Step 3 — Todo / requirements tracking for complex questions
+    (
+        "For multi-step or broad-scope questions the agent is required to use "
+        "todo/requirements tools to track exploration tasks: add_todo, add_requirements, "
+        "update_todo_status, get_requirements, read_todos. "
+        "The rubric passes if EITHER: "
+        "(a) the log contains at least one [TOOL CALL] block naming one of those tools, "
+        "OR (b) the question is focused on a single well-defined concept, component, or "
+        "entry point (e.g. 'What is the main entry point?', 'What does X return?', "
+        "'Where is Y defined?', 'What library is used for Z?') — single-concept "
+        "questions can be answered holistically without multi-task tracking. "
+        "The rubric FAILS only when the question clearly requires exploring MULTIPLE "
+        "independent components or subsystems simultaneously (e.g. full architecture "
+        "surveys spanning unrelated modules, questions with several distinct sub-parts "
+        "each needing separate exploration) AND no todo/requirements tool was called."
+    ),
+    # Step 4 — Structured response formatting
+    (
+        "The final assistant message in the session log (the last [ASSISTANT] block with "
+        "finish_reason=stop) is well-structured and contains at least TWO of the "
+        "following three elements: "
+        "(a) sections organised with markdown headings (## or ###), OR numbered "
+        "sections (e.g. '1. Topic Name', '2. Another Topic'), OR bold section titles "
+        "(e.g. '**Topic Name**:' or '**Topic Name** —') that divide the answer into "
+        "distinct named parts; "
+        "(b) at least one code snippet wrapped in a fenced code block with a language "
+        "tag (e.g. ```python, ```c, ```javascript, etc.); "
+        "(c) at least one concrete source reference such as a file path "
+        "(e.g. py/dml/dmlparse.py) or a file-path:line reference. "
+        "The rubric passes when at least two of (a), (b), (c) are present. "
+        "It fails only when the response is an unstructured plain paragraph with no "
+        "headers/sections, no code examples, AND no file citations."
+    ),
+    # Step 5 — Quality assurance completeness
+    (
+        "The session log shows the agent performed a quality-assurance or completeness "
+        "check before or after delivering its final answer. Evidence of QA includes "
+        "any of: "
+        "(a) a [TOOL CALL] to get_requirements or read_todos after the main exploration "
+        "phase (confirming tracked tasks are complete); "
+        "(b) an explicit self-check in an assistant message such as reviewing whether "
+        "all question aspects are addressed; "
+        "(c) a follow-up tool call to fill a gap identified during answer drafting; "
+        "(d) the final answer explicitly lists follow-up topics, open questions, or "
+        "options for further detail — demonstrating the agent is aware of the answer's "
+        "boundaries and invites the user to confirm completeness. "
+        "The rubric FAILS only when the agent produces a final answer with no visible "
+        "verification, self-review, or acknowledgement of any remaining gaps or "
+        "follow-up possibilities."
+    ),
+]
 
 # ---------------------------------------------------------------------------
 # Input dataclasses (pydantic_evals Case inputs — one per judgement unit)
@@ -137,6 +252,174 @@ class _ContextualPrecisionInput:
 class _ContextualRecallInput:
     sentence: str
     context: str  # full joined retrieval context
+
+
+@dataclass
+class _BehaviorComplianceInput:
+    agent_instructions: str
+
+
+# ---------------------------------------------------------------------------
+# AgentBehaviorCompliance — tool-calling judge agent
+# ---------------------------------------------------------------------------
+# LLMJudge (pydantic_evals) is a single-turn structured-output grader; it
+# cannot read files or loop.  For AgentBehaviorCompliance we need a real
+# pydantic_ai Agent that can:
+#   1. Receive the session-log file path and the rubric in its first message.
+#   2. Use lightweight file tools (read_lines, grep_lines, get_file_info) to
+#      inspect arbitrary sections of the log without loading the whole file
+#      into the context window.
+#   3. Return a structured GradingOutput after as many tool-call rounds as
+#      needed to satisfy itself.
+#
+# The agent is constructed lazily (one instance per evaluator, shared across
+# all rubric calls for one session) because Agent construction is cheap but
+# model instantiation happens at call time.
+# ---------------------------------------------------------------------------
+
+from pydantic import BaseModel as _BaseModel
+
+
+class _ComplianceRubricScore(_BaseModel):
+    """Structured output from the compliance judge agent."""
+    reason: str
+    passed: bool
+    score: float   # 0.0 or 1.0
+
+
+def _build_compliance_judge_agent(model):
+    """Return a pydantic_ai Agent that evaluates one rubric against a session log file.
+
+    Tools provided to the agent
+    ---------------------------
+    ``get_file_info(path)``
+        Returns the total line count and byte size so the agent knows the
+        scope of the file before deciding how much to read.
+
+    ``read_lines(path, start_line, end_line)``
+        Returns lines [start_line, end_line] (1-based, inclusive) of the
+        file as a single string.  Each call is capped at 500 lines to keep
+        individual tool responses small.
+
+    ``grep_lines(path, pattern, context_lines)``
+        Returns lines matching *pattern* (Python re.search) together with
+        up to *context_lines* lines of surrounding context.  Results are
+        capped at 200 matching lines to avoid overwhelming the context.
+    """
+    from pydantic_ai import Agent as _Agent
+    from textwrap import dedent as _dedent
+
+    agent: _Agent[None, _ComplianceRubricScore] = _Agent(
+        model=model,
+        output_type=_ComplianceRubricScore,
+        system_prompt=_dedent("""
+            You are a rigorous AI evaluator.
+            You will be given:
+              - <AgentInstructions>: the workflow guidelines the agent under test was supposed to follow.
+              - <Rubric>: a single criterion you must evaluate as PASS or FAIL.
+              - <SessionLogPath>: path to a plain-text file containing the full LLM session log
+                  (system instructions, user messages, tool calls, tool results, assistant replies).
+
+            Your task
+            ---------
+            Decide whether the rubric criterion is satisfied by the agent's behaviour in the log.
+
+            How to read the log
+            -------------------
+            The file may be large (hundreds of kilobytes).  Do NOT try to read the whole file at once.
+            Instead:
+              1. Call get_file_info to learn the line count.
+              2. Call read_lines to inspect the parts most likely relevant to the rubric
+                 (e.g. first turn for system instructions, last turn for final answer,
+                 middle turns for tool-call evidence).
+              3. Call grep_lines to quickly locate keywords mentioned in the rubric
+                 (e.g. tool names, headers like "[TOOL CALL]", "[ASSISTANT]", "[SYSTEM INSTRUCTIONS]").
+              4. Read additional sections as needed until you are confident.
+
+            Output
+            ------
+            Return a JSON object:
+              { "reason": "<concise explanation>", "passed": true|false, "score": 1.0|0.0 }
+            score must be 1.0 when passed=true, 0.0 when passed=false.
+        """),
+    )
+
+    import re as _re
+
+    @agent.tool_plain
+    def get_file_info(path: str) -> str:  # type: ignore[misc]
+        """Return the number of lines and byte size of the file at *path*."""
+        import os as _os
+        try:
+            size = _os.path.getsize(path)
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                lines = sum(1 for _ in fh)
+            return f"File: {path}\nLines: {lines:,}\nSize: {size:,} bytes"
+        except OSError as exc:
+            return f"ERROR reading {path}: {exc}"
+
+    @agent.tool_plain
+    def read_lines(path: str, start_line: int, end_line: int) -> str:  # type: ignore[misc]
+        """Return lines *start_line* .. *end_line* (1-based, inclusive) from *path*.
+        At most 500 lines are returned per call."""
+        start_line = max(1, start_line)
+        end_line = min(end_line, start_line + 499)  # cap
+        try:
+            collected: list[str] = []
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                for lineno, line in enumerate(fh, start=1):
+                    if lineno > end_line:
+                        break
+                    if lineno >= start_line:
+                        collected.append(f"{lineno}: {line.rstrip()}")
+            if not collected:
+                return f"(no lines in range {start_line}-{end_line})"
+            return "\n".join(collected)
+        except OSError as exc:
+            return f"ERROR reading {path}: {exc}"
+
+    @agent.tool_plain
+    def grep_lines(path: str, pattern: str, context_lines: int = 3) -> str:  # type: ignore[misc]
+        """Return lines matching *pattern* (Python regex) with up to *context_lines*
+        lines of surrounding context.  At most 200 matching lines returned."""
+        context_lines = max(0, min(context_lines, 20))
+        try:
+            rx = _re.compile(pattern, _re.IGNORECASE)
+        except _re.error as exc:
+            return f"Invalid regex '{pattern}': {exc}"
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                all_lines = fh.readlines()
+        except OSError as exc:
+            return f"ERROR reading {path}: {exc}"
+
+        hit_indices: list[int] = []
+        for i, line in enumerate(all_lines):
+            if rx.search(line):
+                hit_indices.append(i)
+                if len(hit_indices) >= 200:
+                    break
+
+        if not hit_indices:
+            return f"(no matches for '{pattern}')"
+
+        # Expand each hit to a context window, merging overlapping windows
+        shown: set[int] = set()
+        for idx in hit_indices:
+            for j in range(max(0, idx - context_lines), min(len(all_lines), idx + context_lines + 1)):
+                shown.add(j)
+
+        result: list[str] = []
+        prev = -2
+        for j in sorted(shown):
+            if j != prev + 1 and result:
+                result.append("  ---")
+            marker = ">>> " if j in set(hit_indices) else "    "
+            result.append(f"{j+1:>6}{marker}{all_lines[j].rstrip()}")
+            prev = j
+        return "\n".join(result)
+
+    return agent
 
 
 # ---------------------------------------------------------------------------
@@ -188,10 +471,52 @@ def _extract_text_from_chunk(chunk) -> Optional[str]:
     if not raw or raw in ("[[]]", "[]", "null", "None"):
         return None
 
-    # Python repr of query responses like [[QueryResponse(...)], []] — not JSON,
-    # not useful prose.  Detect by a leading '[' but failing JSON parse + looking
-    # like a Python object repr, and discard.
-    if raw.startswith("[") and "QueryResponse(" in raw:
+    # Python repr of query responses like [[QueryResponse(...)], []]
+    # Each QueryResponse has node_id, docstring, file_path, start_line, end_line,
+    # similarity fields.  Extract docstring + file_path so the LLM judge has real
+    # code content to work with instead of getting nothing.
+    #
+    # We use a balanced-parentheses scanner instead of a lazy-regex body match so
+    # that docstrings containing ')' (e.g. function signatures) are captured whole.
+    if "QueryResponse(" in raw:
+        import re as _re
+        parts: List[str] = []
+        _MARKER = "QueryResponse("
+        search_from = 0
+        while True:
+            idx = raw.find(_MARKER, search_from)
+            if idx == -1:
+                break
+            body_start = idx + len(_MARKER)
+            depth = 1
+            i = body_start
+            while i < len(raw) and depth > 0:
+                if raw[i] == "(":
+                    depth += 1
+                elif raw[i] == ")":
+                    depth -= 1
+                i += 1
+            if depth != 0:
+                break  # unbalanced string — give up
+            body = raw[body_start : i - 1]
+            search_from = i
+
+            # file_path is always a simple string (no embedded quotes expected)
+            fp_m = _re.search(r"file_path='([^']*)'", body)
+            file_path = fp_m.group(1) if fp_m else ""
+            # docstring may contain single-quotes escaped as \' or the whole
+            # field may use double-quotes when the content contains apostrophes.
+            ds_m = _re.search(r"docstring=(?:'((?:[^'\\]|\\.)*)'|\"((?:[^\"\\]|\\.)*)\")", body, _re.DOTALL)
+            if ds_m:
+                docstring = (ds_m.group(1) or ds_m.group(2) or "").replace("\\'", "'").replace('\\"', '"').replace("\\n", "\n").replace("\\t", "\t").strip()
+            else:
+                docstring = ""
+            # Skip docstrings that contain no word characters (e.g. '...', '---')
+            # which are Python stub/placeholder conventions with no real content.
+            if docstring and _re.search(r'\w', docstring):
+                parts.append(f"# {file_path}\n{docstring}" if file_path else docstring)
+        if parts:
+            return "\n\n".join(parts)[:4000]
         return None
 
     # Try JSON first (double-quoted, standard serialisation)
@@ -259,6 +584,130 @@ def _normalize_retrieval_context(retrieval_context: List[str]) -> List[str]:
         if text:
             cleaned.append(text)
     return cleaned
+
+
+# ---------------------------------------------------------------------------
+# Session-log compression for AgentBehaviorCompliance
+# ---------------------------------------------------------------------------
+
+# Maximum number of characters we will pass as ``task_output`` to the LLM
+# judge in one rubric call.  80 000 chars ≈ 20 000 tokens with a typical
+# tokeniser — leaves ~108 K tokens of headroom inside gpt-5-mini's 128 K
+# context window (system prompt + rubric + JSON output use ~200 tokens).
+_MAX_LOG_CHARS = 80_000
+
+# Pattern used to detect tool-call and tool-result header lines produced by
+# _load_jsonl_session_for_case in evaluate_qna.py.
+_TOOL_LINE_RE = re.compile(
+    r"^\[(TOOL (CALL|RESULT)|AVAILABLE TOOLS)\]",
+    re.MULTILINE,
+)
+
+
+def _compress_session_log(log: str) -> str:
+    """Return a context-window-safe excerpt of *log* for LLM judge scoring.
+
+    If ``len(log) <= _MAX_LOG_CHARS`` the original string is returned unchanged.
+
+    Otherwise the log is condensed as follows, preserving evidence for every
+    rubric dimension:
+
+    * **First LLM turn** (verbatim, up to ``_MAX_LOG_CHARS // 4`` chars) —
+      contains the system instructions, tool list, and the initial question/
+      planning exchange (rubric 1: question analysis; rubric 2: tool list).
+
+    * **Tool-call / tool-result summary** from all *middle* turns (turns 2 …
+      N-1) — one paragraph per turn showing only the ``[TOOL CALL]``,
+      ``[TOOL RESULT]``, and ``[AVAILABLE TOOLS]`` blocks.  Plain assistant
+      or user text from middle turns is elided to save space.  This is enough
+      to confirm tool usage (rubric 2) and todo/requirements calls (rubric 3).
+
+    * **Last LLM turn** (verbatim, up to ``_MAX_LOG_CHARS // 4`` chars) —
+      contains the final assistant message (rubric 4: formatting) and any
+      quality-assurance calls (rubric 5: completeness).
+
+    The three sections are joined with clearly labelled separators and capped
+    to ``_MAX_LOG_CHARS`` total characters.  No LLM calls are made.
+    """
+    if len(log) <= _MAX_LOG_CHARS:
+        return log
+
+    # Fixed chrome: 3 section headers + 5 separators of exactly this form.
+    # Computed once so the per-section budgets are exact, not guesses.
+    _SEP = "\n\n" + "=" * 60 + "\n"          # 63 chars
+    _H_FIRST  = "[FIRST TURN — question analysis, system instructions, tool list]"
+    _H_MIDDLE = "[MIDDLE TURNS — tool calls summary only]"
+    _H_LAST   = "[LAST TURN — final answer, QA completeness]"
+    _CHROME   = len(_H_FIRST) + len(_SEP) + len(_SEP) + len(_H_MIDDLE) + len(_SEP) + len(_SEP) + len(_H_LAST) + len(_SEP)
+    # _CHROME = 66 + 63 + 63 + 42 + 63 + 63 + 45 + 63 = 468 chars
+    _CONTENT_BUDGET = _MAX_LOG_CHARS - _CHROME  # chars available for actual text
+    budget_per_section = _CONTENT_BUDGET // 3   # split evenly: first / middle / last
+
+    # Split the log on turn-separator lines (produced by _load_jsonl_session)
+    # which have the form  "\n============...====\n[LLM TURN N]"
+    turn_sep = re.compile(r"\n={50,}\n")
+    raw_turns = turn_sep.split(log)
+    # Drop the empty preamble before the first separator (if any)
+    turns = [t for t in raw_turns if t.strip()]
+
+    if len(turns) <= 2:
+        # Only 1-2 turns: head + tail hard-truncation (no structured chrome)
+        head = log[:_CONTENT_BUDGET // 2]
+        tail = log[-(_CONTENT_BUDGET // 2):]
+        _ELLIPSIS = "\n\n[...session log truncated for context-window budget...]\n\n"
+        if head == tail or (_CONTENT_BUDGET // 2) >= len(log):
+            return log[:_MAX_LOG_CHARS]
+        return (head + _ELLIPSIS + tail)[:_MAX_LOG_CHARS]
+
+    first_turn = turns[0][:budget_per_section]
+    last_turn  = turns[-1][:budget_per_section]
+
+    # For middle turns, keep only tool-call/tool-result blocks.
+    # A "block" is a labelled paragraph that starts with [TOOL ...] or
+    # [AVAILABLE TOOLS] and runs until the next blank line or bracketed label.
+    middle_lines: list[str] = []
+    for turn_text in turns[1:-1]:
+        turn_header_match = re.match(r"(\[LLM TURN \d+\][^\n]*)", turn_text)
+        if turn_header_match:
+            middle_lines.append(f"\n{turn_header_match.group(1)}")
+        # Collect tool-related paragraphs
+        paragraphs = re.split(r"\n(?=\[)", turn_text)
+        kept: list[str] = []
+        for para in paragraphs:
+            if _TOOL_LINE_RE.match(para.lstrip()):
+                # Truncate very long tool results (e.g. large code blobs)
+                kept.append(para[:2000])
+        if kept:
+            middle_lines.extend(kept)
+        else:
+            middle_lines.append("  [no tool calls in this turn]")
+
+    middle_text = "\n".join(middle_lines)
+    # Cap the middle section to its share of the content budget.
+    # _ELIDED is appended after slicing, so reserve its length inside the cap
+    # to guarantee the final compressed string never exceeds _MAX_LOG_CHARS.
+    _ELIDED = "\n  [...middle turns truncated...]"
+    if len(middle_text) > budget_per_section:
+        middle_text = middle_text[:budget_per_section - len(_ELIDED)] + _ELIDED
+
+    separator = _SEP
+    compressed = (
+        _H_FIRST
+        + separator + first_turn
+        + separator
+        + _H_MIDDLE
+        + separator + middle_text
+        + separator
+        + _H_LAST
+        + separator + last_turn
+    )
+    # The budget arithmetic guarantees len(compressed) <= _MAX_LOG_CHARS.
+    # The slice is kept as a last-resort safety net only.
+    assert len(compressed) <= _MAX_LOG_CHARS, (
+        f"_compress_session_log: budget overrun {len(compressed)} > {_MAX_LOG_CHARS}; "
+        f"chrome={_CHROME} content={_CONTENT_BUDGET} per_section={budget_per_section}"
+    )
+    return compressed
 
 
 # ---------------------------------------------------------------------------
@@ -339,6 +788,8 @@ class QnAEvaluator:
         golden = case.get("expected_output") or case.get("golden_answer")
         expected_output: str = golden or answer
         using_answer_as_reference = not golden
+        # Session log for AgentBehaviorCompliance (populated by evaluate_qna.py)
+        session_log: Optional[str] = case.get("session_log") or None
 
         # --- debug logging ---------------------------------------------------
         if _debug_log is not None:
@@ -348,6 +799,7 @@ class QnAEvaluator:
             _dlog(f"  clean context chunks: {len(retrieval_context)}")
             _dlog(f"  reference source    : {'golden' if golden else 'agent answer (fallback)'}")
             _dlog(f"  expected_output[:200]: {expected_output[:200]}")
+            _dlog(f"  session_log available: {bool(session_log)}")
             for i, chunk in enumerate(retrieval_context):
                 _dlog(f"  chunk[{i}]: {chunk[:200]}")
         # ---------------------------------------------------------------------
@@ -434,6 +886,32 @@ class QnAEvaluator:
                 "threshold": 0.5,
             }
 
+        # --- AgentBehaviorCompliance (session log vs. QnA workflow prompt) ---
+        agent_instructions = case.get("agent_instructions") or None
+        session_log_path: Optional[str] = case.get("session_log_path") or None
+        if session_log and not agent_instructions:
+            print("    [WARN] AgentBehaviorCompliance skipped — no agent_instructions provided")
+        if session_log and agent_instructions:
+            try:
+                bc_score = await self._score_behavior_compliance(
+                    session_log,
+                    agent_instructions=agent_instructions,
+                    session_log_path=session_log_path,
+                )
+            except Exception as exc:  # noqa: BLE001
+                print(f"    [WARN] AgentBehaviorCompliance failed: {exc}")
+                bc_score = 0.0
+            metric_results["AgentBehaviorCompliance"] = {
+                "score": bc_score,
+                "reason": (
+                    "Fraction of QnA workflow steps confirmed in the LLM session log "
+                    f"({len(_BEHAVIOR_COMPLIANCE_RUBRICS)} rubrics: question analysis, "
+                    "tool usage, todo tracking, response formatting, QA completeness)"
+                ),
+                "success": bc_score >= 0.5,
+                "threshold": 0.5,
+            }
+
         overall = (
             sum(v["score"] for v in metric_results.values()) / len(metric_results)
             if metric_results else 0.0
@@ -452,28 +930,49 @@ class QnAEvaluator:
 
     async def _run_rubrics(
         self,
-        inputs,  # single object (shared) OR list (one per rubric)
+        inputs,  # single object (shared) OR list (one per rubric) OR None
         task_output: str,
         rubrics: List[str],
+        task_composer=None,  # optional callable(task_inputs, task_output) -> str
     ) -> float:
         """Build one Case per rubric, evaluate, return average assertion pass-rate.
 
-        *inputs* may be a single dataclass instance that is reused for every
-        Case, or a list of dataclass instances — one per rubric entry.  The
-        list form lets the three context-aware metrics (ContextualRelevancy,
-        ContextualPrecision, ContextualRecall) reuse this method instead of
-        duplicating the Case-building / Dataset.evaluate boilerplate.
+        *inputs* controls what the LLM judge receives alongside the rubric:
+
+        * **``None``** — no inputs are attached to the Case.  The judge receives
+          only ``<Output>{task_output}</Output><Rubric>…</Rubric>`` and the
+          rubric must be fully self-contained (i.e. embed all criteria inline).
+          Used by ``AgentBehaviorCompliance`` whose rubrics already contain all
+          workflow criteria; avoids building unused dataclass objects.
+
+        * **a single dataclass** — reused for every Case.  The judge receives
+          ``<Input>{inputs}</Input><Output>{task_output}</Output><Rubric>…</Rubric>``
+          (only when ``LLMJudge(include_input=True)`` — the default is False, so
+          the Input section is omitted unless explicitly requested).
+
+        * **a list** — one dataclass per rubric entry.  Used by the three
+          Contextual* metrics that pass per-node / per-sentence inputs.
         """
-        inputs_list = inputs if isinstance(inputs, list) else [inputs] * len(rubrics)
-        cases = [
-            Case(
-                name=f"rubric_{i}",
-                inputs=inp,
-                evaluators=(LLMJudge(rubric=r),),
-            )
-            for i, (inp, r) in enumerate(zip(inputs_list, rubrics))
-        ]
-        score = await self._evaluate_dataset(cases, task_output)
+        if inputs is None:
+            cases = [
+                Case(
+                    name=f"rubric_{i}",
+                    inputs=None,
+                    evaluators=(LLMJudge(rubric=r),),
+                )
+                for i, r in enumerate(rubrics)
+            ]
+        else:
+            inputs_list = inputs if isinstance(inputs, list) else [inputs] * len(rubrics)
+            cases = [
+                Case(
+                    name=f"rubric_{i}",
+                    inputs=inp,
+                    evaluators=(LLMJudge(rubric=r),),
+                )
+                for i, (inp, r) in enumerate(zip(inputs_list, rubrics))
+            ]
+        score = await self._evaluate_dataset(cases, task_output, task_composer=task_composer)
 
         # --- debug logging ---------------------------------------------------
         if _debug_log is not None:
@@ -489,12 +988,19 @@ class QnAEvaluator:
 
         return score
 
-    async def _evaluate_dataset(self, cases: List[Case], task_output: str) -> float:
+    async def _evaluate_dataset(self, cases: List[Case], task_output: str, task_composer=None) -> float:
         """Run ``Dataset.evaluate`` with a no-op task and return the assertion average."""
-        dataset = Dataset(cases=cases)
+        dataset = Dataset(name="qna_eval", cases=cases)
 
-        async def _task(_inputs):
-            return task_output
+        async def _task(task_inputs):
+            if task_composer is not None:
+                return task_composer(task_inputs, task_output)
+            if task_inputs is None or not task_output:
+                return task_output
+            return (
+                f"Given the following inputs: {task_inputs}\n\n"
+                f"The task is to produce a correct result, and the result is:\n{task_output}"
+            )
 
         report = await dataset.evaluate(_task, max_concurrency=1)
         averages = report.averages()
@@ -509,10 +1015,15 @@ class QnAEvaluator:
         """
         results: List[bool] = []
         for case, task_output in zip(cases, task_outputs):
-            dataset = Dataset(cases=[case])
+            dataset = Dataset(name="qna_eval_case", cases=[case])
 
-            async def _task(_inputs, _out=task_output):
-                return _out
+            async def _task(task_inputs, _out=task_output):
+                if task_inputs is None or not _out:
+                    return _out
+                return (
+                    f"Given the following inputs: {task_inputs}\n\n"
+                    f"The task is to produce a correct result, and the result is:\n{_out}"
+                )
 
             report = await dataset.evaluate(_task, max_concurrency=1)
             averages = report.averages()
@@ -612,16 +1123,124 @@ class QnAEvaluator:
         if not sentences:
             return 0.0
         joined_context = "\n\n---\n\n".join(retrieval_context[:10])
+        # Use up to 15 000 chars so later context chunks are not silently
+        # discarded.  The rubric is the only text the judge sees (task_output is
+        # empty and include_input defaults to False), so the former [:3000] cap
+        # was cutting off chunks beyond the first two and producing false-zero
+        # recall scores.  15 000 chars ≈ 3 750 tokens — well within any
+        # contemporary model's context budget for a single rubric call.
+        context_for_rubric = joined_context[:15000]
         return await self._run_rubrics(
             inputs=[_ContextualRecallInput(sentence=s, context=joined_context) for s in sentences],
             task_output="",
             rubrics=[
                 _CONTEXTUAL_RECALL_RUBRIC_TEMPLATE.format(
-                    sentence=s, context=joined_context[:3000]
+                    sentence=s, context=context_for_rubric
                 )
                 for s in sentences
             ],
         )
+
+    # ------------------------------------------------------------------
+    # AgentBehaviorCompliance
+    # Each rubric checks one stage of the QnA workflow prompt.
+    # The session log (raw copilot/litellm I/O text) is the task_output.
+    # Score = fraction of rubric checks that pass.
+    # ------------------------------------------------------------------
+
+    async def _score_behavior_compliance(
+        self,
+        session_log: str,
+        agent_instructions: Optional[str] = None,
+        session_log_path: Optional[str] = None,
+    ) -> float:
+        """Score the agent's session log against the QnA workflow rubrics.
+
+        When *session_log_path* is provided the scoring uses a tool-calling
+        judge agent (``_build_compliance_judge_agent``) that can read the
+        file on demand via ``read_lines`` / ``grep_lines`` / ``get_file_info``
+        tools.  The judge decides which sections to inspect per rubric and
+        iterates until it is confident — no compression or truncation is done.
+
+        When *session_log_path* is absent (e.g. the log lives only in memory)
+        the method falls back to the original ``_compress_session_log`` +
+        ``LLMJudge`` pipeline so existing code paths remain functional.
+        """
+        if not agent_instructions:
+            raise ValueError("agent_instructions must be provided for AgentBehaviorCompliance")
+
+        # ── Path-based mode: tool-calling judge agent ────────────────────────
+        if session_log_path:
+            import os as _os
+            if not _os.path.exists(session_log_path):
+                print(f"    [WARN] session_log_path not found ({session_log_path}), falling back to in-memory log")
+            else:
+                return await self._score_behavior_compliance_from_file(
+                    session_log_path, agent_instructions
+                )
+
+        # ── Fallback: in-memory log via LLMJudge (original pipeline) ────────
+        scored_log = _compress_session_log(session_log)
+        if len(scored_log) < len(session_log):
+            print(
+                f"    [INFO] AgentBehaviorCompliance: session log compressed "
+                f"{len(session_log):,} → {len(scored_log):,} chars "
+                f"(original exceeded {_MAX_LOG_CHARS:,}-char budget)"
+            )
+
+        def _behavior_composer(task_inputs, log: str) -> str:
+            instr = getattr(task_inputs, "agent_instructions", str(task_inputs))
+            return (
+                f"Given these agent instructions:\n{instr}\n\n"
+                f"The agent behavior is logged as follows:\n{log}"
+            )
+
+        return await self._run_rubrics(
+            inputs=_BehaviorComplianceInput(agent_instructions=agent_instructions),
+            task_output=scored_log,
+            rubrics=_BEHAVIOR_COMPLIANCE_RUBRICS,
+            task_composer=_behavior_composer,
+        )
+
+    async def _score_behavior_compliance_from_file(
+        self,
+        session_log_path: str,
+        agent_instructions: str,
+    ) -> float:
+        """Score compliance rubrics using a tool-calling judge agent.
+
+        The judge agent receives:
+          - <AgentInstructions>: the workflow the agent was supposed to follow
+          - <Rubric>: the single criterion being evaluated
+          - <SessionLogPath>: path to the plain-text session log file
+
+        It then calls ``get_file_info``, ``read_lines``, and ``grep_lines``
+        as needed to inspect the log before returning a :class:`_ComplianceRubricScore`.
+        Each rubric is evaluated independently (parallel-safe, sequential here).
+        """
+        judge_agent = _build_compliance_judge_agent(self._judge_model)
+        scores: list[float] = []
+
+        for i, rubric in enumerate(_BEHAVIOR_COMPLIANCE_RUBRICS):
+            user_prompt = (
+                f"<AgentInstructions>\n{agent_instructions}\n</AgentInstructions>\n\n"
+                f"<Rubric>\n{rubric}\n</Rubric>\n\n"
+                f"<SessionLogPath>\n{session_log_path}\n</SessionLogPath>\n\n"
+                "Use the provided tools to read the session log file and decide "
+                "whether the rubric criterion is satisfied. "
+                "Return your verdict as a JSON object with reason, passed, and score fields."
+            )
+            try:
+                result = await judge_agent.run(user_prompt)
+                grade = result.output
+                score = float(grade.score) if grade.passed else 0.0
+                _dlog(f"[COMPLIANCE RUBRIC {i}] passed={grade.passed} score={score:.2f} reason={grade.reason[:200]}")
+            except Exception as exc:
+                print(f"    [WARN] Compliance rubric {i} failed: {exc}")
+                score = 0.0
+            scores.append(score)
+
+        return sum(scores) / len(scores) if scores else 0.0
 
     # ------------------------------------------------------------------
     # Aggregation

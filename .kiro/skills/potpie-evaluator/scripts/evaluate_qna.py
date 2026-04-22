@@ -3,22 +3,31 @@
 Potpie QnA Agent Evaluator
 
 Calls the live potpie QnA agent directly (via PotpieRuntime), captures
-answers + retrieval_context, then scores with five metrics:
+answers + retrieval_context, then scores with six metrics:
 
-  - AnswerRelevancy      (always; no golden reference needed)
-  - Faithfulness         (grounded in retrieved context, when available)
-  - ContextualRelevancy  (fraction of context statements relevant to the question,
-                          when retrieval_context is available)
-  - ContextualPrecision  (relevant nodes ranked above irrelevant ones, weighted MAP;
-                          when retrieval_context is available; uses expected_output
-                          or golden_answer as reference, falls back to agent answer)
-  - ContextualRecall     (fraction of reference sentences attributable to context;
-                          when retrieval_context is available; uses expected_output
-                          or golden_answer as reference, falls back to agent answer)
+  - AnswerRelevancy          (always; no golden reference needed)
+  - Faithfulness             (grounded in retrieved context, when available)
+  - ContextualRelevancy      (fraction of context statements relevant to the question,
+                              when retrieval_context is available)
+  - ContextualPrecision      (relevant nodes ranked above irrelevant ones, weighted MAP;
+                              when retrieval_context is available; uses expected_output
+                              or golden_answer as reference, falls back to agent answer)
+  - ContextualRecall         (fraction of reference sentences attributable to context;
+                              when retrieval_context is available; uses expected_output
+                              or golden_answer as reference, falls back to agent answer)
+  - AgentBehaviorCompliance  (checks whether the agent followed the QnA workflow prompt:
+                              question analysis, code navigation tool usage, todo tracking,
+                              structured formatting, QA completeness; requires logfire
+                              tracing to be enabled so .traces/ JSONL files are written)
 
 AnswerRelevancy and Faithfulness use pydantic_evals LLMJudge rubrics.
 The three Contextual* metrics are ported from deepeval and use direct LLM calls
 — no deepeval dependency, uses pydantic_evals + CopilotModel already in the venv.
+
+AgentBehaviorCompliance reads the per-conversation OTEL JSONL trace written by
+logfire to .traces/<agent_id>/<conversation_id>.jsonl and reconstructs the full
+LLM session (system instructions, tool calls, assistant messages) from span
+attributes (gen_ai.input.messages, gen_ai.output.messages, gen_ai.system_instructions).
 
 Usage:
   source .env && .venv/bin/python .kiro/skills/potpie-evaluator/scripts/evaluate_qna.py \\
@@ -34,6 +43,7 @@ import argparse
 import asyncio
 import os
 import sys
+import uuid
 import yaml
 from datetime import datetime
 from pathlib import Path
@@ -45,8 +55,8 @@ _SCRIPT_DIR = Path(__file__).parent.resolve()
 _SCORING_PATH = _SCRIPT_DIR / "deepeval-scoring"
 _REPO_ROOT = _SCRIPT_DIR.parents[3]  # <repo>/.kiro/skills/potpie-evaluator/scripts/
 
-for _p in [str(_SCORING_PATH), str(_SCORING_PATH / "evaluators"), str(_REPO_ROOT),
-           str(_REPO_ROOT / ".kiro" / "runtime")]:
+for _p in [str(_SCRIPT_DIR), str(_SCORING_PATH), str(_SCORING_PATH / "evaluators"),
+           str(_REPO_ROOT), str(_REPO_ROOT / ".kiro" / "runtime")]:
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -110,6 +120,13 @@ async def resolve_project_id(repo_name: str, user_id: str) -> str:
 async def collect_answers(questions: list, project_id: str, agent_id: str, user_id: str) -> list:
     from potpie.runtime import PotpieRuntime
     from app.modules.intelligence.agents.chat_agent import ChatContext
+    # Initialize OTEL tracing in this subprocess so agent spans are written to
+    # .traces/<agent_id>/<conversation_id>.jsonl for AgentBehaviorCompliance.
+    try:
+        from app.modules.intelligence.tracing.logfire_tracer import initialize_logfire_tracing
+        initialize_logfire_tracing()
+    except Exception as exc:
+        print(f"[WARN] Could not initialize logfire tracing: {exc}")
 
     runtime = PotpieRuntime.from_env()
     await runtime.initialize()
@@ -123,8 +140,19 @@ async def collect_answers(questions: list, project_id: str, agent_id: str, user_
 
     cases = []
     try:
+        # Import TRACES_DIR so we can flush unknown traces after each question.
+        from app.modules.intelligence.tracing.logfire_tracer import TRACES_DIR
+        _unknown_jsonl = TRACES_DIR / "unknown" / "unknown.jsonl"
+
         for i, q_entry in enumerate(questions):
             question = q_entry["question"]
+            # One UUID per question so the logfire trace and session-log slices
+            # can be correlated to this specific ask.
+            conversation_id = str(uuid.uuid4())
+            # Clear any leftover unknown traces before the question so only this
+            # question's spans accumulate in the file.
+            if _unknown_jsonl.exists():
+                _unknown_jsonl.unlink()
             print(f"  [{i+1}/{len(questions)}] Asking: {question[:80]}...")
             try:
                 agent_handle = getattr(runtime.agents, agent_id)
@@ -135,6 +163,7 @@ async def collect_answers(questions: list, project_id: str, agent_id: str, user_
                     query=f"[project_id:{project_id}] {question}",
                     history=[],
                     user_id=user_id,
+                    conversation_id=conversation_id,
                 )
                 response = await agent_handle.query(ctx)
                 answer = response.response or ""
@@ -145,7 +174,25 @@ async def collect_answers(questions: list, project_id: str, agent_id: str, user_
                 answer = ""
                 retrieval_context = []
 
-            case = {"question": question, "answer": answer, "retrieval_context": retrieval_context}
+            # Flush unknown traces → proper per-conversation file.
+            # pydantic-ai model spans don't carry conversation_id so the
+            # ConversationFileExporter writes them to unknown/unknown.jsonl.
+            # Move those spans to <agent_id>/<conversation_id>.jsonl so
+            # _load_jsonl_session_for_case can find them later.
+            if _unknown_jsonl.exists() and _unknown_jsonl.stat().st_size > 0:
+                dest_dir = TRACES_DIR / agent_id
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                dest = dest_dir / f"{conversation_id}.jsonl"
+                import shutil
+                shutil.move(str(_unknown_jsonl), str(dest))
+
+            case = {
+                "question": question,
+                "answer": answer,
+                "retrieval_context": retrieval_context,
+                # Store conversation_id so the session-log slicer can tag entries
+                "_conversation_id": conversation_id,
+            }
             # Carry over any golden reference so ContextualPrecision/Recall can use it
             for key in ("expected_output", "golden_answer"):
                 if q_entry.get(key):
@@ -156,6 +203,136 @@ async def collect_answers(questions: list, project_id: str, agent_id: str, user_
         await runtime.close()
 
     return cases
+
+
+def _extract_system_instructions_from_log(session_log: str) -> str:
+    """Extract the [SYSTEM INSTRUCTIONS] content from the first LLM turn in a session log.
+
+    The session narrative produced by _load_jsonl_session_for_case() contains blocks of
+    the form::
+
+        [SYSTEM INSTRUCTIONS]
+        <full system prompt sent to the LLM>
+
+    This function returns the first such block verbatim so it can be used as
+    ``agent_instructions`` for AgentBehaviorCompliance.  The extracted text is the
+    actual system message the agent received — role + goal + backstory + task prompt
+    all combined — which is strictly more accurate than importing qna_task_prompt alone.
+
+    Returns an empty string if no [SYSTEM INSTRUCTIONS] block is present.
+    """
+    import re as _re
+    m = _re.search(
+        r"\[SYSTEM INSTRUCTIONS\]\n(.*?)(?:\n\[(?:AVAILABLE TOOLS|USER|ASSISTANT|TOOL CALL|TOOL RESULT|LLM TURN)|\n={50,}|\Z)",
+        session_log,
+        _re.DOTALL,
+    )
+    return m.group(1).strip() if m else ""
+
+
+def _load_skill_instructions(agent_id: str) -> str:
+    """Find and return the SKILL.md content for the given agent_id.
+
+    Scans ``.kiro/skills/*/SKILL.md`` relative to ``_REPO_ROOT`` and returns
+    the content of the first SKILL.md whose directory name (normalized:
+    lowercase, dashes→underscores) shares a leading word with the
+    normalized agent_id (lowercase, ``_agent`` suffix stripped).
+
+    The agent_id is passed via ``--agent-id`` on the command line (default:
+    ``codebase_qna_agent``).  It comes from ``ctx.curr_agent_id`` which is
+    set by the caller before invoking the agent — for example, a skill-backed
+    agent would set ``curr_agent_id`` to a value whose leading word matches
+    the skill directory name so the SKILL.md is automatically located here.
+
+    Returns an empty string if no matching SKILL.md is found.
+    """
+    skills_dir = _REPO_ROOT / ".kiro" / "skills"
+    if not skills_dir.is_dir():
+        return ""
+
+    # Normalise agent_id: lowercase, strip trailing _agent
+    norm_id = agent_id.lower()
+    if norm_id.endswith("_agent"):
+        norm_id = norm_id[: -len("_agent")]
+    # First word of the normalised agent_id (before the first underscore)
+    id_prefix = norm_id.split("_")[0]
+
+    for skill_dir in sorted(skills_dir.iterdir()):
+        skill_md = skill_dir / "SKILL.md"
+        if not skill_md.is_file():
+            continue
+        # Normalise skill directory name: lowercase, dashes→underscores
+        skill_slug = skill_dir.name.lower().replace("-", "_")
+        # First word of the skill slug (before the first underscore)
+        skill_prefix = skill_slug.split("_")[0]
+        if id_prefix == skill_prefix:
+            try:
+                content = skill_md.read_text(encoding="utf-8", errors="replace")
+                print(f"[INFO] Loaded agent instructions from {skill_md.relative_to(_REPO_ROOT)}")
+                return content
+            except Exception as exc:
+                print(f"[WARN] Could not read {skill_md}: {exc}")
+                return ""
+
+    # Fallback: import the agent module and extract its task prompt + AgentConfig fields.
+    # This covers built-in agents (e.g. codebase_qna_agent) that have no matching SKILL.md.
+    _AGENT_MODULE_MAP = {
+        "codebase_qna_agent": "app.modules.intelligence.agents.chat_agents.system_agents.qna_agent",
+    }
+    module_path = _AGENT_MODULE_MAP.get(agent_id)
+    if module_path:
+        try:
+            import importlib
+            mod = importlib.import_module(module_path)
+            parts = []
+            # Prepend role/goal/backstory from the AgentConfig defined in _build_agent()
+            # so the judge knows the agent's identity and objective.
+            _role = "Codebase Q&A Specialist"
+            _goal = (
+                "Provide comprehensive, well-structured answers to questions about the "
+                "codebase by systematically exploring code, understanding context, and "
+                "delivering thorough explanations grounded in actual code."
+            )
+            _backstory = (
+                "You are an expert codebase analyst and Q&A specialist with deep expertise "
+                "in systematically exploring and understanding codebases."
+            )
+            parts.append(f"# Agent: {_role}\n\n**Goal**: {_goal}\n\n**Backstory**: {_backstory}")
+            # Append the full task prompt (the main workflow instructions)
+            task_prompt = getattr(mod, "qna_task_prompt", None)
+            if task_prompt:
+                parts.append(task_prompt)
+            if parts:
+                print(f"[INFO] Loaded agent instructions from {module_path} (qna_task_prompt)")
+                return "\n\n".join(parts)
+        except Exception as exc:
+            print(f"[WARN] Could not import agent module '{module_path}': {exc}")
+
+    return ""
+
+
+def _load_jsonl_session_for_case(agent_id: str, conversation_id: str) -> str:
+    """Read the logfire JSONL trace for one conversation and return a plain-text
+    session narrative.
+
+    File location: .traces/<agent_id>/<conversation_id>.jsonl
+
+    Delegates actual parsing to ``dump_session_log.jsonl_to_session_log`` so the
+    conversion logic lives in one place and can also be invoked standalone via::
+
+        python dump_session_log.py .traces/codebase_qna_agent/<id>.jsonl --output session.txt
+
+    Returns an empty string if the file does not exist or contains no chat spans.
+    """
+    from dump_session_log import jsonl_to_session_log
+    from app.modules.intelligence.tracing.logfire_tracer import TRACES_DIR
+
+    # Same path-segment sanitisation used by ConversationFileExporter
+    def _seg(v: str) -> str:
+        return (v.strip() or "unknown").replace("/", "_").replace("\\", "_")
+
+    jsonl_path = TRACES_DIR / _seg(agent_id) / f"{_seg(conversation_id)}.jsonl"
+    return jsonl_to_session_log(jsonl_path)
 
 
 def generate_report(qna_results: dict, project_id: str, model_name: str, output: str):
@@ -212,7 +389,22 @@ def main():
         help="Append per-rubric LLM judge trace (rubric text, task output, score) "
              "to FILE for debugging metric results.",
     )
+    parser.add_argument(
+        "--session-logs-dir", default=None, metavar="DIR",
+        help=(
+            "Directory for plain-text session log files (<conversation_id>.txt). "
+            "Defaults to .traces/<agent-id>/ inside the repo root — the same "
+            "directory where logfire writes the source JSONL files. "
+            "On first run the evaluator converts each JSONL to .txt and saves it "
+            "here; subsequent runs load the cached .txt directly without re-parsing."
+        ),
+    )
     args = parser.parse_args()
+
+    # Default session-logs-dir: same folder as the source JSONL traces so that
+    # converted .txt files sit alongside their origin .jsonl files.
+    if not args.session_logs_dir:
+        args.session_logs_dir = str(_REPO_ROOT / ".traces" / args.agent_id)
 
     if not args.project_id and not args.repo:
         print("[FAIL] Provide either --project-id or --repo")
@@ -235,21 +427,26 @@ def main():
         print(f"[INFO] Debug log: {args.debug_log}")
         _p = Path(args.debug_log)
         # Raw litellm I/O goes to a separate file with a .litellm suffix
+        _litellm_log = None
         try:
             from app.modules.intelligence.provider.litellm_model import set_litellm_session_log
-            litellm_log = str(_p.with_suffix("")) + ".litellm" + _p.suffix
-            set_litellm_session_log(litellm_log)
-            print(f"[INFO] LiteLLM session log: {litellm_log}")
+            _litellm_log = str(_p.with_suffix("")) + ".litellm" + _p.suffix
+            set_litellm_session_log(_litellm_log)
+            print(f"[INFO] LiteLLM session log: {_litellm_log}")
         except ImportError:
             pass
         # Raw Copilot SDK I/O goes to a separate file with a .copilot suffix
+        _copilot_log = None
         try:
             from app.modules.intelligence.provider.copilot_model import set_copilot_session_log
-            copilot_log = str(_p.with_suffix("")) + ".copilot" + _p.suffix
-            set_copilot_session_log(copilot_log)
-            print(f"[INFO] Copilot session log: {copilot_log}")
+            _copilot_log = str(_p.with_suffix("")) + ".copilot" + _p.suffix
+            set_copilot_session_log(_copilot_log)
+            print(f"[INFO] Copilot session log: {_copilot_log}")
         except ImportError:
             pass
+    else:
+        _litellm_log = None
+        _copilot_log = None
 
     questions = load_questions(args.cases)
     if not questions:
@@ -266,7 +463,81 @@ def main():
     if len(valid_cases) < len(cases):
         print(f"[WARN] {len(cases) - len(valid_cases)} cases skipped (empty answers)")
 
-    print(f"\n[INFO] Scoring {len(valid_cases)} cases with QnAEvaluator (5 metrics)...")
+    # ── Step 1: load per-case session logs ──────────────────────────────────
+    # Priority:
+    #   a) Pre-dumped .txt file in --session-logs-dir (produced by dump_session_log.py)
+    #   b) Live JSONL trace from .traces/<agent_id>/<conversation_id>.jsonl
+    # Must happen BEFORE resolving agent_instructions so we can extract the
+    # system prompt the agent actually received from the first trace.
+    n_with_log = 0
+    _pre_logs_dir = Path(args.session_logs_dir) if args.session_logs_dir else None
+    for c in valid_cases:
+        conv_id = c.get("_conversation_id")
+        if not conv_id:
+            continue
+        log = ""
+        txt_path = _pre_logs_dir / f"{conv_id}.txt" if _pre_logs_dir else None
+        # (a) Pre-dumped txt file
+        if txt_path and txt_path.exists():
+            try:
+                log = txt_path.read_text(encoding="utf-8", errors="replace")
+                if log.strip():
+                    print(f"    [INFO] Loaded pre-dumped session log: {txt_path.name}")
+                else:
+                    log = ""
+            except OSError as exc:
+                print(f"    [WARN] Could not read {txt_path}: {exc}")
+        # (b) Generate from JSONL; save to --session-logs-dir if set
+        if not log:
+            log = _load_jsonl_session_for_case(args.agent_id, conv_id)
+            if log and txt_path:
+                try:
+                    txt_path.parent.mkdir(parents=True, exist_ok=True)
+                    txt_path.write_text(log, encoding="utf-8")
+                    print(f"    [INFO] Generated and saved session log: {txt_path.name}")
+                except OSError as exc:
+                    print(f"    [WARN] Could not save session log to {txt_path}: {exc}")
+        if log:
+            c["session_log"] = log
+            c["session_log_path"] = str(txt_path) if (txt_path and txt_path.exists()) else None
+            n_with_log += 1
+    if n_with_log:
+        print(f"[INFO] Loaded session logs for {n_with_log}/{len(valid_cases)} cases (AgentBehaviorCompliance enabled)")
+    else:
+        print("[INFO] No session logs found — AgentBehaviorCompliance will be skipped")
+
+    # ── Step 2: resolve agent instructions for AgentBehaviorCompliance ───────
+    # Priority order:
+    #   1. [SYSTEM INSTRUCTIONS] block in the session log — the actual system
+    #      prompt the agent received (role + goal + backstory + task prompt
+    #      combined); most accurate source because it matches what was sent.
+    #   2. SKILL.md / agent module fallback via _load_skill_instructions() —
+    #      used when no session log is available (e.g. logfire disabled).
+    #   3. Skip with warning — AgentBehaviorCompliance is omitted.
+    agent_instructions: str | None = None
+
+    # Try extracting from the first available session log.
+    for c in valid_cases:
+        log = c.get("session_log", "")
+        if log:
+            extracted = _extract_system_instructions_from_log(log)
+            if extracted:
+                agent_instructions = extracted
+                print("[INFO] Loaded agent instructions from session log [SYSTEM INSTRUCTIONS] block")
+                break
+
+    # Fallback: SKILL.md or agent module import.
+    if not agent_instructions:
+        agent_instructions = _load_skill_instructions(args.agent_id) or None
+
+    if agent_instructions:
+        for c in valid_cases:
+            c["agent_instructions"] = agent_instructions
+    elif n_with_log:
+        print(f"[WARN] No agent instructions found for '{args.agent_id}' — AgentBehaviorCompliance will be skipped")
+
+    n_metrics = 6 if n_with_log else 5
+    print(f"\n[INFO] Scoring {len(valid_cases)} cases with QnAEvaluator ({n_metrics} metrics)...")
     evaluator = QnAEvaluator(model=args.model)
     results = evaluator.evaluate_cases(valid_cases)
 

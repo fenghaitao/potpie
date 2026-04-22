@@ -34,6 +34,9 @@ from app.modules.utils.logger import setup_logger
 
 try:
     import litellm
+    # Silently drop params unsupported by the target model (e.g. temperature=0.1
+    # raises UnsupportedParamsError on gpt-5 family which only accepts temperature=1).
+    litellm.drop_params = True
 except ImportError as e:
     raise ImportError("Please install `litellm` to use LiteLLMModel") from e
 
@@ -179,6 +182,36 @@ class LiteLLMModel(Model):
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
+
+    @classmethod
+    async def agenerate_text(
+        cls,
+        model_name: str,
+        messages: list[dict],
+        temperature: float = 0.1,
+    ) -> str:
+        """One-shot text completion from raw OpenAI-format messages.
+
+        Calls ``litellm.acompletion`` directly with the raw message dicts,
+        respecting LLM_API_BASE and LLM_API_VERSION env vars.
+        """
+        import os
+        kwargs: dict[str, Any] = {
+            "model": model_name,
+            "messages": messages,
+            "temperature": temperature,
+        }
+        api_base = os.getenv("LLM_API_BASE")
+        if api_base:
+            kwargs["api_base"] = api_base
+        api_version = os.getenv("LLM_API_VERSION")
+        if api_version:
+            kwargs["api_version"] = api_version
+        resp = await litellm.acompletion(**kwargs)
+        choice = resp.choices[0]
+        msg = getattr(choice, "message", None)
+        content = getattr(msg, "content", None) if msg is not None else None
+        return (content or "").strip()
 
     def _build_kwargs(
         self,

@@ -292,6 +292,50 @@ MODEL_CONFIG_MAP = {
         "base_url": None,
         "api_version": None,
     },
+    # gpt-5 family via GitHub Copilot API (LiteLLM routing).
+    # Only temperature=1 is supported; other values raise UnsupportedParamsError.
+    "github_copilot/gpt-5-mini": {
+        "provider": "github_copilot",
+        "auth_provider": "github_copilot",
+        "context_window": 128000,
+        "default_params": {"temperature": 1.0, "max_tokens": 16384},
+        "capabilities": {
+            "supports_pydantic": True,
+            "supports_streaming": True,
+            "supports_vision": False,
+            "supports_tool_parallelism": True,
+        },
+        "base_url": None,
+        "api_version": None,
+    },
+    "github_copilot/gpt-5.1": {
+        "provider": "github_copilot",
+        "auth_provider": "github_copilot",
+        "context_window": 128000,
+        "default_params": {"temperature": 1.0, "max_tokens": 16384},
+        "capabilities": {
+            "supports_pydantic": True,
+            "supports_streaming": True,
+            "supports_vision": False,
+            "supports_tool_parallelism": True,
+        },
+        "base_url": None,
+        "api_version": None,
+    },
+    "github_copilot/gpt-5.2": {
+        "provider": "github_copilot",
+        "auth_provider": "github_copilot",
+        "context_window": 128000,
+        "default_params": {"temperature": 1.0, "max_tokens": 16384},
+        "capabilities": {
+            "supports_pydantic": True,
+            "supports_streaming": True,
+            "supports_vision": False,
+            "supports_tool_parallelism": True,
+        },
+        "base_url": None,
+        "api_version": None,
+    },
     # ------------------------------------------------------------------ #
     # Copilot CLI SDK models (auth_provider="copilot_cli")               #
     # Routes through the github-copilot-sdk package (CopilotModel),      #

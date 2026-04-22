@@ -162,6 +162,12 @@ def safe_git_operation(
                 f"Git operation '{operation_name}' failed after {max_retries} attempts: {e}"
             ) from e
 
+        except FileNotFoundError:
+            # File-not-found is expected when callers probe for files that may
+            # not exist (e.g. pyproject.toml in a non-Python repo).  Re-raise
+            # immediately — the caller already handles this gracefully.
+            raise
+
         except Exception as e:
             error_str = str(e).lower()
 

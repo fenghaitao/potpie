@@ -1366,7 +1366,6 @@ async def _wiki(repo_name: str, branch: str, output_dir: Optional[str],
     from pydantic_ai_skills import SkillsToolset
     from pydantic_ai_skills.directory import SkillsDirectory
     from pydantic_ai_skills.local import LocalSkillScriptExecutor
-    from app.modules.intelligence.provider.litellm_model import LiteLLMModel
 
     def dbg(msg):
         if verbose:
@@ -1434,7 +1433,7 @@ async def _wiki(repo_name: str, branch: str, output_dir: Optional[str],
     )
 
     model_name = os.environ.get("CHAT_MODEL", "github_copilot/gpt-4o")
-    model = LiteLLMModel(model_name)
+    model = _make_model(model_name)
 
     if verbose:
         executor = StreamingLocalSkillScriptExecutor(
@@ -1518,7 +1517,6 @@ async def _deepwiki_open_wiki(
     from pydantic_ai import Agent, RunContext
     from pydantic_ai_skills import SkillsToolset
     from pydantic_ai_skills.directory import SkillsDirectory
-    from app.modules.intelligence.provider.litellm_model import LiteLLMModel
 
     def dbg(msg):
         if verbose:
@@ -1564,7 +1562,7 @@ async def _deepwiki_open_wiki(
     ))
 
     model_name = os.environ.get("CHAT_MODEL", "github_copilot/gpt-4o")
-    model = LiteLLMModel(model_name)
+    model = _make_model(model_name)
 
     if verbose:
         executor = StreamingLocalSkillScriptExecutor(
@@ -2291,6 +2289,31 @@ async def _cache_clean(
 # UTILITY FUNCTIONS
 # ============================================================================
 
+def _make_model(model_name: str, available_tools: "list[str] | None" = None):
+    """Return the appropriate pydantic-ai Model for *model_name*.
+
+    Model names starting with ``copilot_cli/`` are routed to
+    :class:`CopilotModel`; everything else is passed to
+    :class:`LiteLLMModel` as-is.
+
+    Args:
+        model_name: LLM model name, e.g. ``'copilot_cli/gpt-4.1'``.
+        available_tools: Whitelist of Copilot-native tools to enable.
+            Pass ``[]`` to disable ALL native tools so the model can only
+            use the pydantic-ai toolsets (e.g. ``run_skill_script``).
+            ``None`` (default) leaves native tools at their default set.
+    """
+    _COPILOT_PREFIX = "copilot_cli/"
+    if model_name.startswith(_COPILOT_PREFIX):
+        from app.modules.intelligence.provider.copilot_model import CopilotModel
+        kwargs: dict = {}
+        if available_tools is not None:
+            kwargs["available_tools"] = available_tools
+        return CopilotModel(model_name[len(_COPILOT_PREFIX):], **kwargs)
+    from app.modules.intelligence.provider.litellm_model import LiteLLMModel
+    return LiteLLMModel(model_name)
+
+
 def _save_last_project(project_id: str, project_name: str):
     """Save last used project to config."""
     import yaml
@@ -2452,7 +2475,6 @@ async def _eval_wiki(
     from pydantic_ai_skills import SkillsToolset
     from pydantic_ai_skills.directory import SkillsDirectory
     from pydantic_ai_skills.local import LocalSkillScriptExecutor
-    from app.modules.intelligence.provider.litellm_model import LiteLLMModel
 
     def dbg(msg: str) -> None:
         if verbose:
@@ -2545,7 +2567,7 @@ async def _eval_wiki(
 
     # ── Build model and executor ────────────────────────────────────────────
     model_name = model or _os.environ.get("CHAT_MODEL", "github_copilot/gpt-4o")
-    litellm_model = LiteLLMModel(model_name)
+    _model = _make_model(model_name)
 
     if verbose:
         executor = StreamingLocalSkillScriptExecutor(
@@ -2559,7 +2581,7 @@ async def _eval_wiki(
     skills_toolset = SkillsToolset(directories=[skills_dir_obj])
 
     agent = Agent(
-        model=litellm_model,
+        model=_model,
         instructions="You are a wiki documentation quality evaluator.",
         toolsets=[skills_toolset],
     )
@@ -2646,7 +2668,7 @@ async def _eval_wiki(
               help="Path to prompt file describing the evaluation task")
 @click.option("--skills-dir", default=".kiro/skills", show_default=True,
               help="Directory containing skill definitions")
-@click.option("--timeout", "-t", default=600, show_default=True, type=int,
+@click.option("--timeout", "-t", default=3600, show_default=True, type=int,
               help="Timeout in seconds for the skill script executor")
 @click.option("--verbose", "-v", is_flag=True, default=False,
               help="Show debug logging (node types, executor steps, tool args)")
@@ -2670,37 +2692,53 @@ def eval(prompt: str, skills_dir: str, timeout: int, verbose: bool, debug_log: O
     asyncio.run(_eval(prompt, skills_dir, timeout, verbose, debug_log))
 
 
-async def _eval(prompt_path: str, skills_dir: str, timeout: int = 600, verbose: bool = False, debug_log: Optional[str] = None):
+async def _eval(prompt_path: str, skills_dir: str, timeout: int = 3600, verbose: bool = False, debug_log: Optional[str] = None):
     import os
     from pydantic_ai import Agent, RunContext
     from pydantic_ai_skills import SkillsToolset
     from pydantic_ai_skills.directory import SkillsDirectory
-    from app.modules.intelligence.provider.litellm_model import LiteLLMModel
+
+    # Enable logfire tracing so AgentBehaviorCompliance can read per-conversation
+    # OTEL JSONL traces from .traces/<agent_id>/<conversation_id>.jsonl
+    from app.modules.intelligence.tracing.logfire_tracer import initialize_logfire_tracing
+    initialize_logfire_tracing()
 
     def dbg(msg):
         if verbose:
             console.print(f"[dim]{msg}[/dim]")
 
-    # Read the prompt
+    # Build the explicit prompt — mirrors the pattern used by _wiki/_deepwiki_open_wiki
+    # so the model receives a fully-specified tool call rather than a vague instruction.
+    repo_root = Path(__file__).parent
+
+    # Resolve and read the prompt file; abort early if it does not exist.
     prompt_file = Path(prompt_path)
     if not prompt_file.is_absolute():
-        prompt_file = Path(__file__).parent / prompt_file
+        prompt_file = repo_root / prompt_file
     if not prompt_file.exists():
-        console.print(f"[bold red]Error:[/bold red] Prompt file not found: {prompt_path}")
+        console.print(f"[red]Error: prompt file not found: {prompt_path}[/red]")
         raise click.Abort()
-    user_prompt = prompt_file.read_text().strip()
+    extra_instructions = prompt_file.read_text().strip()
 
-    # Resolve any relative file paths in the prompt to absolute, so the skill
-    # script can find them regardless of its working directory
-    cases_abs = str(Path(__file__).parent / "evaluation/qna/qna_eval_dml_cases.yaml")
+    cases_abs = str(repo_root / "evaluation/qna/qna_eval_dml_cases.yaml")
+    output_abs = str(repo_root / "evaluation/qna/score.md")
     script_args: dict = {
         "cases": cases_abs,
         "repo": "device-modeling-language",
+        "output": output_abs,
     }
     if debug_log:
         script_args["debug-log"] = debug_log
-    user_prompt = user_prompt + (
-        f"\n\nIMPORTANT: run_skill_script takes args as a dict, not a list."
+
+    user_prompt = (
+        f"{extra_instructions}\n\n"
+        f"Run the potpie-evaluator skill to evaluate QnA agent response quality.\n"
+        f"Call run_skill_script with these exact arguments — do NOT respond conversationally,\n"
+        f"do NOT say the script is already running, just call the tool now:\n"
+        f"  skill_name='potpie-evaluator'\n"
+        f"  script_name='scripts/evaluate_qna.py'\n"
+        f"  args={script_args}\n"
+        f"\nIMPORTANT: run_skill_script takes args as a dict, not a list."
         f" Use: skill_name='potpie-evaluator', script_name='scripts/evaluate_qna.py',"
         f" args={script_args}"
     )
@@ -2708,12 +2746,15 @@ async def _eval(prompt_path: str, skills_dir: str, timeout: int = 600, verbose: 
     # Resolve skills directory relative to repo root
     skills_path = Path(skills_dir)
     if not skills_path.is_absolute():
-        skills_path = Path(__file__).parent / skills_path
+        skills_path = repo_root / skills_path
 
-    # Build model — use LiteLLMModel with the configured CHAT_MODEL
+    # Build model — prefer CopilotModel for copilot_cli/ prefixed names.
+    # Pass available_tools=[] to DISABLE all Copilot-native tools (bash, shell,
+    # file system, etc.) so the model's only available tool is run_skill_script
+    # from SkillsToolset.  Without this, gpt-5-mini picks up its native shell
+    # tool and runs the script as a background process, bypassing our executor.
     model_name = os.environ.get("CHAT_MODEL", "github_copilot/gpt-4o")
-    from pydantic_ai_skills.local import LocalSkillScriptExecutor
-    model = LiteLLMModel(model_name)
+    model = _make_model(model_name, available_tools=[])
 
     if verbose:
         executor = StreamingLocalSkillScriptExecutor(
@@ -2725,9 +2766,22 @@ async def _eval(prompt_path: str, skills_dir: str, timeout: int = 600, verbose: 
     skills_dir_obj = SkillsDirectory(path=str(skills_path), script_executor=executor)
     skills_toolset = SkillsToolset(directories=[skills_dir_obj])
 
+    _COPILOT_PREFIX = "copilot_cli/"
+    if model_name.startswith(_COPILOT_PREFIX):
+        _instructions = (
+            "You are an evaluation script runner. Your ONLY job is to call "
+            "run_skill_script EXACTLY ONCE with the arguments you were given. "
+            "Call it immediately in your very first response — do not write any text, "
+            "do not ask questions, do not say the script is running. Just call the tool.\n"
+            "After the tool returns its result, output the result as your final answer "
+            "and STOP. NEVER call run_skill_script a second time."
+        )
+    else:
+        _instructions = "You are a helpful evaluation assistant."
+
     agent = Agent(
         model=model,
-        instructions="You are a helpful evaluation assistant.",
+        instructions=_instructions,
         toolsets=[skills_toolset],
     )
 
@@ -2739,16 +2793,56 @@ async def _eval(prompt_path: str, skills_dir: str, timeout: int = 600, verbose: 
     console.print(f"[dim]Prompt: {user_prompt}[/dim]\n")
     dbg("Building agent...")
 
-    async with agent.iter(user_prompt) as agent_run:
+    from pydantic_ai.usage import UsageLimits
+
+    async with agent.iter(
+        user_prompt,
+        usage_limits=UsageLimits(request_limit=3),
+    ) as agent_run:
         dbg("Agent started, iterating nodes...")
+        script_run_count = 0
+        script_just_ran = False  # set True after run_skill_script node is processed;
+                                 # checked at top of the NEXT iteration to break before
+                                 # the model's summarisation request (which would send
+                                 # the full tool output back and blow the token limit).
         async for node in agent_run:
+            # Break BEFORE advancing to the next node when the script already ran.
+            # At this point the previous CallToolsNode (run_skill_script) has
+            # already executed and streamed its output; score.md is written.
+            # The next node would be a model request to summarise ~372K tokens —
+            # we skip that entirely.
+            if script_just_ran:
+                dbg("Script output received — stopping before summarisation request.")
+                break
+
             dbg(f"Node: {type(node).__name__}")
             if Agent.is_call_tools_node(node):
+                has_script_call = any(
+                    getattr(p, "tool_name", None) == "run_skill_script"
+                    for p in node.model_response.parts
+                )
+                if has_script_call:
+                    script_run_count += 1
+                    if script_run_count > 1:
+                        # Duplicate: break before the tool runs again.
+                        dbg("Duplicate run_skill_script detected — stopping agent loop.")
+                        break
+                    # First call: let it execute (iterator advances on next __anext__),
+                    # then break at the top of the following iteration.
+                    script_just_ran = True
+
+                # Log every model-response part so it's clear what was called.
+                # tool_name is on ToolCallPart; TextPart has content/text.
                 for part in node.model_response.parts:
-                    if hasattr(part, "tool_name"):
-                        console.print(f"\n[dim cyan]🔧 {part.tool_name}[/dim cyan]")
-                        if verbose and hasattr(part, "args"):
-                            dbg(f"  args: {part.args}")
+                    tool_name = getattr(part, "tool_name", None)
+                    if tool_name:
+                        console.print(f"\n[dim cyan]🔧 {tool_name}[/dim cyan]")
+                        if verbose:
+                            dbg(f"  args: {getattr(part, 'args', {})}")
+                    elif verbose:
+                        text = getattr(part, "content", None) or getattr(part, "text", None)
+                        if text:
+                            dbg(f"  [text part] {str(text)[:300]}")
             elif Agent.is_end_node(node):
                 console.print(f"\n[bold green]✅ Result:[/bold green]\n")
                 console.print(Markdown(str(node.data.output)))

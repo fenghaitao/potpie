@@ -17,15 +17,24 @@ Token budget: ``GRAPH_RAG_MAX_CONTEXT_CHARS`` truncates the assembled markdown c
 
 from __future__ import annotations
 
-import os
 import time
 from typing import Any, Literal
 
-import litellm
 from neo4j import GraphDatabase
 from sqlalchemy.orm import Session
 
 from app.core.config_provider import config_provider
+
+_COPILOT_PREFIX = "copilot_cli/"
+async def _llm_call(messages: list, temperature: float = 0.1) -> str:
+    """Call the configured graph-RAG model, routing through the appropriate Model class."""
+    model = config_provider.get_graph_rag_query_model()
+    if model.startswith(_COPILOT_PREFIX):
+        from app.modules.intelligence.provider.copilot_model import CopilotModel
+        return await CopilotModel.agenerate_text(model[len(_COPILOT_PREFIX):], messages)
+    from app.modules.intelligence.provider.litellm_model import LiteLLMModel
+    return await LiteLLMModel.agenerate_text(model, messages, temperature=temperature)
+
 from app.modules.parsing.knowledge_graph.code_embedding import encode_text
 from app.modules.parsing.knowledge_graph.graph_rag_helpers import (
     parse_keyword_json,
@@ -68,30 +77,12 @@ Output:"""
 
 
 async def _extract_keywords_llm(query: str) -> tuple[list[str], list[str]]:
-    model = config_provider.get_graph_rag_query_model()
     prompt = _KEYWORDS_EXTRACTION.format(query=query)
-    messages = [{"role": "user", "content": prompt}]
-    kwargs: dict[str, Any] = {
-        "model": model,
-        "messages": messages,
-        "temperature": 0.1,
-    }
-    api_base = os.getenv("LLM_API_BASE")
-    if api_base:
-        kwargs["api_base"] = api_base
-    api_version = os.getenv("LLM_API_VERSION")
-    if api_version:
-        kwargs["api_version"] = api_version
-    resp = await litellm.acompletion(**kwargs)
-    choice = resp.choices[0]
-    msg = getattr(choice, "message", None)
-    content = getattr(msg, "content", None) if msg is not None else None
-    raw = (content or "").strip()
+    raw = await _llm_call([{"role": "user", "content": prompt}], temperature=0.1)
     return parse_keyword_json(raw)
 
 
 async def _answer_llm(user_query: str, context: str) -> str:
-    model = config_provider.get_graph_rag_query_model()
     temperature = config_provider.get_graph_rag_query_temperature()
     sys_prompt = f"""You are a codebase assistant. Answer using ONLY the Context below.
 If the Context is insufficient, say so. Use Markdown. Be concise but structured.
@@ -99,25 +90,10 @@ If the Context is insufficient, say so. Use Markdown. Be concise but structured.
 --- Context ---
 {context}
 """
-    kwargs: dict[str, Any] = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": user_query},
-        ],
-        "temperature": temperature,
-    }
-    api_base = os.getenv("LLM_API_BASE")
-    if api_base:
-        kwargs["api_base"] = api_base
-    api_version = os.getenv("LLM_API_VERSION")
-    if api_version:
-        kwargs["api_version"] = api_version
-    resp = await litellm.acompletion(**kwargs)
-    choice = resp.choices[0]
-    msg = getattr(choice, "message", None)
-    content = getattr(msg, "content", None) if msg is not None else None
-    return (content or "").strip()
+    return await _llm_call(
+        [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_query}],
+        temperature=temperature,
+    )
 
 
 class Neo4jGraphRagService:

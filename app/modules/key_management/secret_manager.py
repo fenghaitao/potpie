@@ -313,6 +313,10 @@ class SecretStorageHandler:
             # For test-user, return None silently instead of logging error
             if is_test_user:
                 return None
+            # HTTPException(404) is raised intentionally above when no secret is
+            # found — don't log it as ERROR since it is expected behaviour.
+            if isinstance(e, HTTPException):
+                raise
             logger.error(f"Error getting secret for {service}: {str(e)}")
             raise
 

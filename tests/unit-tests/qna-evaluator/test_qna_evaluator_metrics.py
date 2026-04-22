@@ -190,7 +190,7 @@ class TestScoreContextualRecall:
         ev = _make_evaluator()
         captured = []
 
-        async def _capture(cases, task_output):
+        async def _capture(cases, task_output, **kwargs):
             captured.extend(cases)
             return 1.0
 
@@ -205,7 +205,7 @@ class TestScoreContextualRecall:
         ev = _make_evaluator()
         received = []
 
-        async def _capture(cases, task_output):
+        async def _capture(cases, task_output, **kwargs):
             for case in cases:
                 received.append(case.inputs.context)
             return 1.0
@@ -248,7 +248,7 @@ class TestScoreContextualRelevancy:
         ev = _make_evaluator()
         captured = []
 
-        async def _capture(cases, task_output):
+        async def _capture(cases, task_output, **kwargs):
             captured.extend(cases)
             return 0.5
 
@@ -261,7 +261,7 @@ class TestScoreContextualRelevancy:
         ev = _make_evaluator()
         captured = []
 
-        async def _capture(cases, task_output):
+        async def _capture(cases, task_output, **kwargs):
             captured.extend(cases)
             return 1.0
 
@@ -607,12 +607,353 @@ class TestNormalizeRetrievalContext:
         assert bad_chunk not in result["retrieval_context"]
         assert good_chunk in result["retrieval_context"]
 
-    def test_python_query_response_repr_returns_none(self):
+    def test_query_response_repr_stub_docstring_returns_none(self):
+        # docstring='...' has no word characters → filtered out → None
         chunk = "[[QueryResponse(node_id='abc', docstring='...', file_path='x.py', start_line=1, end_line=5, similarity=0.76)], []]"
         assert _mod._extract_text_from_chunk(chunk) is None
+
+    def test_query_response_repr_real_docstring_extracts_content(self):
+        # docstring has real word content → should be extracted
+        chunk = "[[QueryResponse(node_id='abc', docstring='def foo(): return 42', file_path='foo.py', start_line=1, end_line=3, similarity=0.9)], []]"
+        result = _mod._extract_text_from_chunk(chunk)
+        assert result is not None
+        assert "def foo(): return 42" in result
+        assert "foo.py" in result
+
+    def test_query_response_repr_docstring_with_parens_extracts_correctly(self):
+        # docstring containing ')' must not truncate the body mid-way
+        chunk = (
+            "[QueryResponse(node_id='n1', "
+            "docstring='method foo(self, x) -> None: pass', "
+            "file_path='bar.py', start_line=5, end_line=8, similarity=0.85)]"
+        )
+        result = _mod._extract_text_from_chunk(chunk)
+        assert result is not None
+        # The full docstring (including the ')' inside it) must be present
+        assert "method foo(self, x) -> None: pass" in result
+
+    def test_query_response_repr_multiple_items_extracted(self):
+        # Multiple QueryResponse objects — both with real docstrings
+        chunk = (
+            "[[QueryResponse(node_id='a', docstring='first item', file_path='a.py', "
+            "start_line=1, end_line=2, similarity=0.8), "
+            "QueryResponse(node_id='b', docstring='second item', file_path='b.py', "
+            "start_line=3, end_line=4, similarity=0.7)], []]"
+        )
+        result = _mod._extract_text_from_chunk(chunk)
+        assert result is not None
+        assert "first item" in result
+        assert "second item" in result
 
     def test_directory_listing_passes_through_as_prose(self):
         chunk = ".deepwiki/\n  10_Object_Model.md\n  11_Templates.md\n"
         result = _mod._extract_text_from_chunk(chunk)
         assert result is not None
         assert "10_Object_Model.md" in result
+
+
+# ===========================================================================
+# 8. _compress_session_log  (pure string, no LLM)
+# ===========================================================================
+
+def _make_turn(n: int, body: str = "") -> str:
+    """Build one formatted LLM turn block as produced by _load_jsonl_session_for_case."""
+    header = f"\n{'=' * 60}\n[LLM TURN {n}]  span='chat claude' status=OK"
+    return header + (f"\n{body}" if body else "")
+
+
+def _make_log(n_turns: int, chars_per_turn: int = 100) -> str:
+    """Return a synthetic session log with *n_turns* turns of *chars_per_turn* each."""
+    return "".join(
+        _make_turn(i, "x" * chars_per_turn) for i in range(1, n_turns + 1)
+    )
+
+
+class TestCompressSessionLog:
+
+    def test_short_log_returned_unchanged(self):
+        log = _make_log(3, chars_per_turn=10)
+        assert len(log) <= _mod._MAX_LOG_CHARS
+        assert _mod._compress_session_log(log) is log
+
+    def test_log_exactly_at_budget_returned_unchanged(self):
+        # Build a log that is exactly _MAX_LOG_CHARS chars.
+        log = "a" * _mod._MAX_LOG_CHARS
+        result = _mod._compress_session_log(log)
+        assert result is log
+
+    def test_oversized_log_fits_within_budget(self):
+        # Generate a log well over the 80 000-char limit.
+        log = _make_log(n_turns=50, chars_per_turn=3000)
+        assert len(log) > _mod._MAX_LOG_CHARS
+        compressed = _mod._compress_session_log(log)
+        assert len(compressed) <= _mod._MAX_LOG_CHARS
+
+    def test_oversized_log_preserves_first_turn_content(self):
+        distinctive_first = "[SYSTEM INSTRUCTIONS]\nThis is the unique system prompt"
+        first_turn = _make_turn(1, distinctive_first)
+        padding = _make_log(40, chars_per_turn=3000)
+        log = first_turn + padding
+        assert len(log) > _mod._MAX_LOG_CHARS
+        compressed = _mod._compress_session_log(log)
+        assert "unique system prompt" in compressed
+
+    def test_oversized_log_preserves_last_turn_content(self):
+        padding = _make_log(40, chars_per_turn=3000)
+        last_turn = _make_turn(41, "[ASSISTANT]  finish_reason=stop\nFinal unique answer text")
+        log = padding + last_turn
+        assert len(log) > _mod._MAX_LOG_CHARS
+        compressed = _mod._compress_session_log(log)
+        assert "Final unique answer text" in compressed
+
+    def test_oversized_log_preserves_tool_calls_in_middle(self):
+        first = _make_turn(1, "x" * 100)
+        middle = _make_turn(2, "[TOOL CALL]  name=ask_knowledge_graph_queries\n{\"query\": \"dml\"}" + "x" * 3000)
+        last = _make_turn(3, "y" * 100)
+        # Repeat middle many times to exceed the 80 000-char budget
+        log = first + middle * 30 + last
+        assert len(log) > _mod._MAX_LOG_CHARS, (
+            f"Log size {len(log)} did not exceed budget {_mod._MAX_LOG_CHARS}; "
+            "increase repetitions or chars_per_turn"
+        )
+        compressed = _mod._compress_session_log(log)
+        assert "ask_knowledge_graph_queries" in compressed
+
+    def test_one_or_two_turns_falls_back_to_head_tail(self):
+        # 2-turn log that exceeds the budget should still fit within limit
+        log = _make_log(n_turns=2, chars_per_turn=60_000)
+        assert len(log) > _mod._MAX_LOG_CHARS
+        compressed = _mod._compress_session_log(log)
+        assert len(compressed) <= _mod._MAX_LOG_CHARS
+
+    def test_oversized_three_turn_log_contains_section_headers(self):
+        log = _make_log(n_turns=3, chars_per_turn=40_000)
+        assert len(log) > _mod._MAX_LOG_CHARS
+        compressed = _mod._compress_session_log(log)
+        assert "FIRST TURN" in compressed
+        assert "LAST TURN" in compressed
+
+
+# ===========================================================================
+# 9. AgentBehaviorCompliance — _evaluate_single routing
+# ===========================================================================
+
+_SAMPLE_SESSION_LOG = (
+    "\n" + "=" * 60 + "\n"
+    "[LLM TURN 1]  span='chat claude' status=OK\n"
+    "\n[SYSTEM INSTRUCTIONS]\n"
+    "You are a Q&A specialist. Analyse the question then use tools.\n"
+    "\n[AVAILABLE TOOLS]  ask_knowledge_graph_queries, fetch_file\n"
+    "\n[USER]\nWhat is the main entry point?\n"
+    "\n[TOOL CALL]  name=ask_knowledge_graph_queries\n{\"query\": \"main entry point\"}\n"
+    "\n[TOOL RESULT]  name=ask_knowledge_graph_queries\nfound in app/main.py\n"
+    "\n[ASSISTANT]  finish_reason=stop\n## Answer\nThe entry point is `app/main.py`.\n"
+)
+
+_SAMPLE_INSTRUCTIONS = (
+    "You are a Q&A specialist. Analyse the question then use tools."
+)
+
+
+class TestAgentBehaviorComplianceRouting:
+    """Tests that _evaluate_single correctly includes/excludes AgentBehaviorCompliance."""
+
+    @pytest.mark.asyncio
+    async def test_metric_absent_when_no_session_log(self):
+        """No session_log → AgentBehaviorCompliance must not appear in metrics."""
+        ev = _make_evaluator()
+        ev._run_rubrics = AsyncMock(return_value=0.8)
+        ev._score_contextual_relevancy = AsyncMock(return_value=0.7)
+        ev._score_contextual_precision = AsyncMock(return_value=0.6)
+        ev._score_contextual_recall = AsyncMock(return_value=0.5)
+
+        result = await ev._evaluate_single({
+            "question": "Q", "answer": "A",
+            "retrieval_context": ["ctx"],
+            "agent_instructions": _SAMPLE_INSTRUCTIONS,
+            # no session_log key
+        })
+
+        assert "AgentBehaviorCompliance" not in result["metrics"]
+
+    @pytest.mark.asyncio
+    async def test_metric_absent_when_session_log_but_no_instructions(self):
+        """session_log present but no agent_instructions → metric skipped (warn only)."""
+        ev = _make_evaluator()
+        ev._run_rubrics = AsyncMock(return_value=0.8)
+
+        result = await ev._evaluate_single({
+            "question": "Q", "answer": "A",
+            "session_log": _SAMPLE_SESSION_LOG,
+            # no agent_instructions
+        })
+
+        assert "AgentBehaviorCompliance" not in result["metrics"]
+
+    @pytest.mark.asyncio
+    async def test_metric_included_when_log_and_instructions_present(self):
+        """Both session_log and agent_instructions → metric is included."""
+        ev = _make_evaluator()
+        ev._run_rubrics = AsyncMock(return_value=0.9)
+        ev._score_behavior_compliance = AsyncMock(return_value=0.75)
+
+        result = await ev._evaluate_single({
+            "question": "Q", "answer": "A",
+            "session_log": _SAMPLE_SESSION_LOG,
+            "agent_instructions": _SAMPLE_INSTRUCTIONS,
+        })
+
+        assert "AgentBehaviorCompliance" in result["metrics"]
+        assert result["metrics"]["AgentBehaviorCompliance"]["score"] == pytest.approx(0.75)
+
+    @pytest.mark.asyncio
+    async def test_compliance_failure_scores_zero_and_does_not_raise(self):
+        """If _score_behavior_compliance raises, score is 0.0 and other metrics continue."""
+        ev = _make_evaluator()
+        ev._run_rubrics = AsyncMock(return_value=0.9)
+        ev._score_behavior_compliance = AsyncMock(side_effect=RuntimeError("judge down"))
+
+        result = await ev._evaluate_single({
+            "question": "Q", "answer": "A",
+            "session_log": _SAMPLE_SESSION_LOG,
+            "agent_instructions": _SAMPLE_INSTRUCTIONS,
+        })
+
+        assert result["metrics"]["AgentBehaviorCompliance"]["score"] == pytest.approx(0.0)
+        assert result["metrics"]["AnswerRelevancy"]["score"] == pytest.approx(0.9)
+
+    @pytest.mark.asyncio
+    async def test_overall_score_includes_compliance_when_present(self):
+        """overall_score must be the mean of ALL metrics including compliance."""
+        ev = _make_evaluator()
+        ev._run_rubrics = AsyncMock(return_value=1.0)
+        ev._score_behavior_compliance = AsyncMock(return_value=0.5)
+
+        result = await ev._evaluate_single({
+            "question": "Q", "answer": "A",
+            "session_log": _SAMPLE_SESSION_LOG,
+            "agent_instructions": _SAMPLE_INSTRUCTIONS,
+        })
+
+        scores = [v["score"] for v in result["metrics"].values()]
+        assert result["overall_score"] == pytest.approx(sum(scores) / len(scores), rel=1e-4)
+        assert "AgentBehaviorCompliance" in result["metrics"]
+
+    @pytest.mark.asyncio
+    async def test_overall_score_excludes_compliance_when_absent(self):
+        """overall_score denominator must not include compliance when it was skipped."""
+        ev = _make_evaluator()
+        ev._run_rubrics = AsyncMock(return_value=0.6)
+
+        result = await ev._evaluate_single({
+            "question": "Q", "answer": "A",
+            # no session_log, no agent_instructions
+        })
+
+        assert "AgentBehaviorCompliance" not in result["metrics"]
+        assert result["overall_score"] == pytest.approx(0.6)
+
+    @pytest.mark.asyncio
+    async def test_score_behavior_compliance_receives_instructions(self):
+        """_score_behavior_compliance must be called with the injected instructions."""
+        ev = _make_evaluator()
+        ev._run_rubrics = AsyncMock(return_value=1.0)
+
+        captured_kwargs: dict = {}
+
+        async def _capture(log, agent_instructions=None, **kwargs):
+            captured_kwargs["agent_instructions"] = agent_instructions
+            return 0.8
+
+        ev._score_behavior_compliance = _capture
+
+        custom_instructions = "Custom workflow: step1, step2, step3."
+        await ev._evaluate_single({
+            "question": "Q", "answer": "A",
+            "session_log": _SAMPLE_SESSION_LOG,
+            "agent_instructions": custom_instructions,
+        })
+
+        assert captured_kwargs["agent_instructions"] == custom_instructions
+
+
+# ===========================================================================
+# 10. _score_behavior_compliance  (_run_rubrics mocked)
+# ===========================================================================
+
+class TestScoreBehaviorCompliance:
+
+    @pytest.mark.asyncio
+    async def test_raises_without_instructions(self):
+        ev = _make_evaluator()
+        with pytest.raises(ValueError, match="agent_instructions"):
+            await ev._score_behavior_compliance(_SAMPLE_SESSION_LOG, agent_instructions=None)
+
+    @pytest.mark.asyncio
+    async def test_raises_with_empty_instructions(self):
+        ev = _make_evaluator()
+        with pytest.raises(ValueError, match="agent_instructions"):
+            await ev._score_behavior_compliance(_SAMPLE_SESSION_LOG, agent_instructions="")
+
+    @pytest.mark.asyncio
+    async def test_returns_run_rubrics_result(self):
+        ev = _make_evaluator()
+        ev._run_rubrics = AsyncMock(return_value=0.8)
+        score = await ev._score_behavior_compliance(
+            _SAMPLE_SESSION_LOG, agent_instructions=_SAMPLE_INSTRUCTIONS
+        )
+        assert score == pytest.approx(0.8)
+
+    @pytest.mark.asyncio
+    async def test_uses_behavior_compliance_rubrics(self):
+        """_run_rubrics must be called with _BEHAVIOR_COMPLIANCE_RUBRICS."""
+        ev = _make_evaluator()
+        captured: dict = {}
+
+        async def _capture(**kwargs):
+            captured.update(kwargs)
+            return 0.7
+
+        ev._run_rubrics = _capture
+        await ev._score_behavior_compliance(
+            _SAMPLE_SESSION_LOG, agent_instructions=_SAMPLE_INSTRUCTIONS
+        )
+
+        assert captured.get("rubrics") is _mod._BEHAVIOR_COMPLIANCE_RUBRICS
+
+    @pytest.mark.asyncio
+    async def test_oversized_log_is_compressed_before_scoring(self):
+        """A log > _MAX_LOG_CHARS must be compressed; _run_rubrics sees ≤ budget chars."""
+        ev = _make_evaluator()
+        received_outputs: list = []
+
+        async def _capture(**kwargs):
+            received_outputs.append(kwargs.get("task_output", ""))
+            return 0.6
+
+        ev._run_rubrics = _capture
+        big_log = _make_log(n_turns=50, chars_per_turn=3000)
+        assert len(big_log) > _mod._MAX_LOG_CHARS
+
+        await ev._score_behavior_compliance(big_log, agent_instructions=_SAMPLE_INSTRUCTIONS)
+
+        assert received_outputs, "_run_rubrics was never called"
+        assert len(received_outputs[0]) <= _mod._MAX_LOG_CHARS
+
+    @pytest.mark.asyncio
+    async def test_short_log_passed_verbatim(self):
+        """A log within the budget must reach _run_rubrics unchanged."""
+        ev = _make_evaluator()
+        received_outputs: list = []
+
+        async def _capture(**kwargs):
+            received_outputs.append(kwargs.get("task_output", ""))
+            return 1.0
+
+        ev._run_rubrics = _capture
+        short_log = _make_log(n_turns=2, chars_per_turn=50)
+        assert len(short_log) <= _mod._MAX_LOG_CHARS
+
+        await ev._score_behavior_compliance(short_log, agent_instructions=_SAMPLE_INSTRUCTIONS)
+
+        assert received_outputs[0] == short_log

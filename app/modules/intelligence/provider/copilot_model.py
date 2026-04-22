@@ -279,6 +279,44 @@ class CopilotModel(Model):
     async def __aexit__(self, *_: Any) -> None:
         await self.cleanup()
 
+    @classmethod
+    async def agenerate_text(
+        cls,
+        model_name: str,
+        messages: list[dict],
+        timeout: float = 120.0,
+    ) -> str:
+        """One-shot text completion from raw OpenAI-format messages.
+
+        Accepts ``[{"role": "system"|"user", "content": "..."}]`` dicts and
+        returns the assistant text. Used by modules that call LiteLLM directly
+        but need to route through Copilot when CHAT_MODEL has a ``copilot_cli/``
+        prefix.
+
+        Converts the raw dicts to pydantic-ai ModelMessage types and delegates
+        to ``request()`` so all logic stays in one place.
+        """
+        from pydantic_ai.models import ModelRequestParameters
+
+        parts: list[Any] = []
+        for m in messages:
+            role, content = m.get("role", "user"), m.get("content", "")
+            if role == "system":
+                parts.append(SystemPromptPart(content=content))
+            else:
+                parts.append(UserPromptPart(content=content))
+
+        pydantic_messages: list[ModelMessage] = [ModelRequest(parts=parts)]
+        params = ModelRequestParameters(
+            function_tools=[], output_tools=[], allow_text_result=True
+        )
+        async with cls(model_name, timeout=timeout) as instance:
+            response = await instance.request(pydantic_messages, None, params)
+            for part in response.parts:
+                if isinstance(part, TextPart):
+                    return part.content
+        return ""
+
     # ------------------------------------------------------------------ #
     # Session helpers                                                      #
     # ------------------------------------------------------------------ #
@@ -364,6 +402,68 @@ class CopilotModel(Model):
         )
 
     @staticmethod
+    def _build_function_tools_instruction(
+        model_request_parameters: ModelRequestParameters,
+    ) -> str:
+        """Inject pydantic-ai function tools into the prompt.
+
+        CopilotModel communicates with the Copilot SDK as plain text; pydantic-ai
+        function tools (e.g. from SkillsToolset) are not automatically forwarded
+        to the model.  This method formats the available function tools as a
+        JSON call contract which the model can follow to invoke a tool.
+
+        The model is instructed to respond with ONLY a JSON envelope when it
+        wants to call a tool::
+
+            {"tool_name": "<name>", "args": {<arguments>}}
+
+        ``_extract_tool_call()`` then parses this envelope from the response.
+        """
+        if not model_request_parameters.function_tools:
+            return ""
+        tool_lines: list[str] = []
+        for t in model_request_parameters.function_tools:
+            desc = t.description or ""
+            schema_json = json.dumps(t.parameters_json_schema)
+            tool_lines.append(f'- "{t.name}": {desc}  |  args schema: {schema_json}')
+        tools_block = "\n".join(tool_lines)
+        return (
+            "\n\nYou have access to the following tools. "
+            "To call a tool respond with ONLY this JSON (no other text):\n"
+            '{"tool_name": "<name>", "args": {<arguments>}}\n\n'
+            f"Available tools:\n{tools_block}\n\n"
+            "Call the appropriate tool now — do NOT describe or explain, just output the JSON."
+        )
+
+    @staticmethod
+    def _extract_tool_call(
+        content: str,
+        function_tools: list,
+    ) -> "Optional[ToolCallPart]":
+        """Parse a tool-call JSON envelope from the model's text response.
+
+        Returns a ``ToolCallPart`` if the content matches the JSON envelope
+        format injected by ``_build_function_tools_instruction``, otherwise
+        returns ``None``.
+        """
+        tool_names = {t.name for t in function_tools}
+        json_str = CopilotModel._extract_json(content)
+        if not json_str:
+            return None
+        try:
+            data = json.loads(json_str)
+            tool_name = data.get("tool_name")
+            if tool_name in tool_names:
+                args = data.get("args", {})
+                return ToolCallPart(
+                    tool_name=tool_name,
+                    args=json.dumps(args),
+                )
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
     def _extract_json(text: str) -> Optional[str]:
         """Try to extract a JSON object from a free-text response."""
         text = text.strip()
@@ -412,6 +512,11 @@ class CopilotModel(Model):
         """Blocking single-turn request via send_and_wait."""
         system_prompt, user_prompt = self._messages_to_prompt(messages)
 
+        # Inject pydantic-ai function tools into the prompt so the model can
+        # call them via the JSON envelope parsed by _extract_tool_call().
+        if model_request_parameters.function_tools:
+            user_prompt += self._build_function_tools_instruction(model_request_parameters)
+
         if model_request_parameters.output_tools:
             user_prompt += self._build_schema_instruction(model_request_parameters)
 
@@ -445,6 +550,18 @@ class CopilotModel(Model):
         _slog_request("request", self._model_name_str, system_prompt, user_prompt, response_text=content)
 
         parts: list[ModelResponsePart] = []
+        # Check for a function tool call first (higher priority than output_tools).
+        if model_request_parameters.function_tools and content:
+            tool_call_part = self._extract_tool_call(content, model_request_parameters.function_tools)
+            if tool_call_part is not None:
+                parts.append(tool_call_part)
+                return ModelResponse(
+                    parts=parts,
+                    usage=RequestUsage(),
+                    model_name=self._model_name_str,
+                    timestamp=now_utc(),
+                    provider_name="copilot",
+                )
         if model_request_parameters.output_tools and content:
             json_str = self._extract_json(content)
             if json_str:
@@ -486,6 +603,10 @@ class CopilotModel(Model):
     ) -> AsyncIterator[StreamedResponse]:
         """Streaming turn via the Copilot SDK event bus."""
         system_prompt, user_prompt = self._messages_to_prompt(messages)
+
+        # Inject pydantic-ai function tools into the prompt (same as request()).
+        if model_request_parameters.function_tools:
+            user_prompt += self._build_function_tools_instruction(model_request_parameters)
 
         if model_request_parameters.output_tools:
             user_prompt += self._build_schema_instruction(model_request_parameters)
@@ -599,6 +720,7 @@ class CopilotStreamedResponse(StreamedResponse):
     ) -> None:
         super().__init__(model_request_parameters)
         self._model_name_value = model_name
+        self._function_tools = model_request_parameters.function_tools or []
         self._stream = stream
         self._timestamp = now_utc()
 
@@ -619,6 +741,33 @@ class CopilotStreamedResponse(StreamedResponse):
         return self._timestamp
 
     async def _get_event_iterator(self) -> AsyncIterator[Any]:
+        # Buffer all streamed content so we can inspect the full response for
+        # function tool call JSON before committing to a TextPart stream.
+        if self._function_tools:
+            accumulated = ""
+            async for part in self._stream:
+                if isinstance(part, TextPart) and part.content:
+                    accumulated += part.content
+
+            tool_call_part = CopilotModel._extract_tool_call(accumulated, self._function_tools)
+            if tool_call_part is not None:
+                event = self._parts_manager.handle_tool_call_part(
+                    vendor_part_id=0,
+                    tool_name=tool_call_part.tool_name,
+                    args=tool_call_part.args_as_json_str(),
+                    tool_call_id=None,
+                )
+                yield event
+                return
+
+            # No tool call found — emit as normal text.
+            if accumulated:
+                for event in self._parts_manager.handle_text_delta(
+                    vendor_part_id=0, content=accumulated
+                ):
+                    yield event
+            return
+
         async for part in self._stream:
             if isinstance(part, TextPart) and part.content:
                 for event in self._parts_manager.handle_text_delta(

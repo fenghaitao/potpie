@@ -542,6 +542,10 @@ CURRENT CONTEXT AND AGENT TASK OVERVIEW:
         "get_code_from_probable_node_name",
         "fetch_file",
         "fetch_files_batch",
+        # code-exploration tools whose results Faithfulness should also see
+        "get_node_neighbours_from_node_id",
+        "get_code_file_structure",
+        "analyze_code_structure",
     })
 
     async def _run_standard(self, ctx: ChatContext) -> ChatAgentResponse:

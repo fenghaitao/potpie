@@ -1,6 +1,284 @@
 cases:
   - question: "What is the overall architecture of this codebase?"
+    expected_output: >
+      The codebase implements the DML (Device Modeling Language) compiler. The core
+      implementation lives under py/dml/ and includes modules for lexing (dmllex.py),
+      parsing (dmlparse.py), AST representation (ast.py), code generation (codegen.py),
+      and backend support (c_backend.py, info_backend.py). Documentation is in doc/ for
+      versions 1.2 and 1.4. Tests are co-located as *_test.py files. Build and utility
+      scripts (Makefile, copy_h.py, generate_env.py) sit at the root.
+
   - question: "What is the main entry point of the DML compiler?"
+    expected_output: >
+      The main entry point is py/__main__.py, which delegates to py/dml/dmlc.py.
+      dmlc.py handles command-line argument parsing, compiler configuration, and
+      orchestrates the full compilation pipeline for DML source files.
+
   - question: "How does the parser work in this project?"
+    expected_output: >
+      The parser is implemented in py/dml/dmlparse.py using the PLY (Python Lex-Yacc)
+      library. Grammar rules are defined as Python functions decorated with @prod_dml12
+      or @prod_dml14 to handle DML version differences. The lexer is in dmllex.py.
+      Parsing produces an AST defined in ast.py.
+
   - question: "What are the main external libraries or dependencies used?"
+    expected_output: >
+      The primary runtime dependency is ply==3.4 (Python Lex-Yacc), declared in
+      py/dml/snyk-requirements.txt and imported in dmlparse.py and the lexer modules.
+      The project also requires the Intel Simics SDK for building and running generated
+      models; this is reflected in MODULEINFO (ip-owner: Simics) and the lib/ and
+      include/simics/ directories. Build tooling relies on a C compiler and standard
+      GNU make infrastructure.
+
   - question: "How is code generation implemented?"
+    expected_output: >
+      Code generation is implemented in py/dml/codegen.py. The codegen_method function
+      (lines 3877-3963) generates C code for DML method implementations, handling
+      input/output arguments, memoization, and scope. The codegen_statement function
+      handles individual statement-level code generation. The generated C code is
+      emitted via the c_backend.py backend.
+
+  - question: "What are all the Python modules in py/dml/ and what is each one responsible for?"
+    expected_output: >
+      The py/dml/ package contains the full compiler implementation. Key modules by
+      responsibility: dmlc.py (CLI entry point and compilation orchestration, ~810 lines);
+      toplevel.py (file parsing, import expansion, version detection, parser caching,
+      ~458 lines); dmlparse.py (PLY grammar rules for both DML 1.2 and 1.4, ~2728 lines);
+      dmllex.py / dmllex12.py / dmllex14.py (lexer definitions per version); ast.py (AST
+      node classes); structure.py (AST-to-object-tree transformation, ~3153 lines);
+      template.py (template hierarchy, rank/order resolution, trait instantiation);
+      traits.py (shared method and trait infrastructure, ~1039 lines); objects.py (DMLObject
+      class hierarchy: Device, Bank, Register, Field, Attribute, etc., ~641 lines);
+      types.py (DMLType hierarchy and type checking, ~1528 lines); symtab.py (symbol
+      table management); ctree.py (C intermediate representation: Statement and expression
+      nodes, ~5511 lines); codegen.py (method-level C code generation, ~4139 lines);
+      c_backend.py (full C file emission, attribute/event/implement generation, ~3551
+      lines); g_backend.py (DML debug info generation); info_backend.py (XML register
+      layout output); output.py (file writing and line directives); logging.py (report(),
+      LogMessage, Site, DMLError, DMLWarning, ~467 lines); messages.py (all error/warning
+      class definitions, ~2778 lines); compat.py (API version compatibility features);
+      crep.py (C representation helpers for device state encoding); expr.py / expr_util.py
+      (typed expression nodes and utilities); serialize.py (DML-to-attr_value_t
+      serialization, ~647 lines); provisional.py (provisional/experimental features);
+      globals.py (compiler-wide mutable state); topsort.py (topological sort utility);
+      set.py / slotsmeta.py (data structure utilities); ai_diagnostics.py (AI-friendly
+      JSON diagnostics export).
+
+  - question: "How does the DMLC compilation pipeline work from source file to C output, step by step?"
+    expected_output: >
+      The pipeline in dmlc.py proceeds as follows: (1) CLI parsing -- dmlc.py uses
+      argparse to handle all flags and sets up global state in dml/globals.py. (2) File
+      parsing -- toplevel.py's parse_main_file() detects the DML version by scanning for
+      the 'dml X.Y;' declaration, selects the appropriate lexer (dmllex12.py or
+      dmllex14.py) and grammar (dmlparse.py), and runs PLY to produce an AST. Imports are
+      recursively expanded. (3) Structure building -- structure.py processes the AST:
+      mkglobals() registers global constants and typedefs; template.py resolves template
+      hierarchies and ranks; traits.py handles shared methods and vtables; mkdev() builds
+      the full DMLObject tree (objects.py). (4) Code generation -- c_backend.py drives
+      emission: it generates the device C struct (generate_structfile), header file
+      (generate_hfile), attribute registration (generate_attributes), implement/interface
+      bindings (generate_implements), event callbacks (generate_simple_events), and the
+      main .c file. codegen.py handles method-level C generation using ctree.py IR nodes.
+      (5) Optional outputs -- g_backend.py emits a .dwo debug file (-g flag);
+      info_backend.py emits an XML register layout (--info flag). All text output goes
+      through output.py which manages indentation and line directives.
+
+  - question: "How does DMLC support two DML language versions (1.2 and 1.4) simultaneously?"
+    expected_output: >
+      DMLC handles both DML 1.2 and 1.4 through version-specific components. toplevel.py
+      detects the version by scanning for the 'dml X.Y;' declaration near the top of the
+      file. The supported versions are (1,2) and (1,4). Separate lexer modules exist:
+      dmllex12.py and dmllex14.py, both registered in dmlparse.py's lexers dict. Separate
+      grammar rules in dmlparse.py are decorated with @prod_dml12 or @prod (common) to
+      distinguish version-specific syntax. PLY parser objects are cached per-version in
+      toplevel.py's parsers dict via get_parser(). In structure.py and codegen.py, version
+      checks use dml.globals.dml_version (a tuple like (1,4)). The compat.py module
+      defines CompatFeature classes (one per deprecated or changed behavior) gated by
+      API version, enabling or disabling specific code paths. The lib/ directory provides
+      separate standard libraries under lib/1.2/ and lib/1.4/.
+
+  - question: "What is the role of ctree.py and how is the C intermediate representation structured?"
+    expected_output: >
+      ctree.py (~5511 lines) defines the typed C intermediate representation (IR) used
+      between the semantic analysis and final C text emission. It contains two main
+      hierarchies: Statement subclasses (Compound, Null, Label, UnrolledLoop, Goto,
+      Throw, GotoBreak, TryCatch, Inline, InlinedMethod, IndicesAssert, Assert, Return,
+      Delete, ExpressionStatement, After, AfterOnHook, ImmediateAfter, etc.) and
+      expression node classes inherited from expr.py. Statements carry a 'site' (source
+      location) for line directives. Control flow is tracked via ControlFlow objects.
+      The toc() method on each node emits the corresponding C text via output.py.
+      Compound statements manage scopes. Inlining is represented explicitly as
+      InlinedMethod nodes. Exception handling maps DML try/catch to C goto/label patterns.
+      The Location class tracks array index variables. mkCompound(), mkReturn(), etc. are
+      factory functions that apply optimizations during construction.
+
+  - question: "How does DMLC build and test itself, and how is the project structured for development?"
+    expected_output: >
+      To build DMLC: check out the repository into modules/dmlc inside a Simics project
+      and run 'make dmlc' (Linux) or 'bin\make dmlc' (Windows). The build copies Python
+      sources from py/dml/ into <hosttype>/bin/dml/python/, copies standard library .dml
+      files from lib/ into <hosttype>/bin/dml/1.4/ (and 1.2/), and copies Simics API
+      .dml files into <hosttype>/bin/dml/api/. Setting PY_SYMLINKS=1 symlinks instead of
+      copies. Unit tests for individual Python modules live alongside the source as
+      *_test.py files (ast_test.py, codegen_test.py, ctree_test.py, reginfo_test.py,
+      set_test.py, slotsmeta_test.py, structure_test.py, topsort_test.py, traits_test.py,
+      types_test.py). The integration test suite lives under test/ and is run via
+      'make test-dmlc' or run_unit_tests.py. Test DML files in test/1.2/ and test/1.4/
+      are organized by category. T126_JOBS controls parallel test execution.
+
+  - question: "What does the compat.py module do and how does it manage backward compatibility in DMLC?"
+    expected_output: >
+      compat.py implements the compatibility feature system that allows DMLC to preserve
+      old (sometimes buggy) behaviors for code that targets older Simics API versions.
+      It defines an API dataclass with ordinal and string fields for versions api_4_8,
+      api_5, api_6, and api_7. Each compatibility behavior is represented as a
+      CompatFeature subclass decorated with @feature, which registers it in the features
+      dict. Each CompatFeature has a tag (class name), a docstring describing the old
+      behavior, a short description, and a last_api_version indicating the last API for
+      which the old behavior applies. In the compiler, code checks whether a feature is
+      active for the current api_version and takes the legacy or modern code path
+      accordingly. This lets a single DMLC binary correctly compile DML targeting
+      different Simics API versions without separate builds.
+
+  - question: "How does DMLC's error and warning reporting system work internally?"
+    expected_output: >
+      The reporting system has two layers. messages.py defines all error and warning
+      classes as subclasses of DMLError (an Exception subclass) or DMLWarning, each with
+      a unique tag (e.g., ETYPE, EUNDEF, EIMPORT, WREF, WNDOC, WWRNSTMT). logging.py
+      provides the infrastructure: the LogMessage base class carries a site (source
+      location), message text, and severity; the report() function is the single entry
+      point for emitting any diagnostic -- it checks whether the tag is suppressed,
+      increments error/warning counters, and writes to stderr. Site is an abstract class
+      with concrete subclasses SimpleSite, DumpableSite, and TemplateSite that encode
+      file/line information. The ErrorContext class manages compiler-phase context for
+      richer error messages. DMLC_DEBUG=1 enables tracebacks; otherwise exceptions are
+      written to dmlc-error.log. Warning suppression is managed per-tag via
+      ignore_warning() / enable_warning(). The --werror flag converts all DMLWarning
+      raises into DMLError raises. ai_diagnostics.py intercepts the report() call to
+      additionally collect structured JSON output when --ai-json is used.
+
+  - question: "How does DMLC handle the template and trait system for DML 1.4 shared methods?"
+    expected_output: >
+      Template processing is split between template.py and traits.py. template.py builds
+      the template hierarchy: each template declaration becomes a Template object with
+      computed rank and dependencies; 'in each' blocks are flattened; conditional
+      instantiation (if/else on parameters) is evaluated. The rank ordering is determined
+      by topsort.py (topological sort). traits.py handles DML 1.4's 'shared' methods,
+      which generate a C vtable (virtual dispatch table) rather than a per-instance
+      method copy. process_trait() in traits.py parses shared method declarations,
+      sessions, hooks, and parameter definitions from the AST. ObjTraits tracks which
+      traits an object instantiates. TraitObjMethod represents a shared method bound to
+      an object. merge_method_impl_maps() and merge_ancestor_vtables() resolve method
+      override chains across template inheritance. typecheck_method_override() validates
+      that overriding methods match their declared signatures. The trait vtable structures
+      are emitted by c_backend.py.
+
+  - question: "What is the objects.py module and what Python classes does it define for the compiler's internal device tree?"
+    expected_output: >
+      objects.py (~641 lines) defines the Python class hierarchy that represents a
+      compiled DML device in memory. The base class is DMLObject, which tracks name,
+      parent, site, and child lookup. CompositeObject extends it with support for ordered
+      children and array dimensions (for array objects). Concrete subclasses map to DML
+      object types: Device (top-level; holds classname, api_version, byte_order),
+      Bank, Register, Field, Connection, Interface, Attribute, Event, Port, Subdevice,
+      Implement, Group (all extend CompositeObject). Session and Saved represent static
+      and checkpointable variable nodes. Hook represents DML 1.4 hook declarations.
+      Method holds method definitions including inp/outp parameter lists, throws flag,
+      and the funcs dict mapping indices to generated C functions. DMLParameter holds
+      parameter declarations with their expression. ParamExpr is the abstract base for
+      compile-time-evaluable parameter values. These objects are created by structure.py
+      and consumed by codegen.py and c_backend.py.
+
+  - question: "How does DMLC emit the final C files and what files does it produce?"
+    expected_output: >
+      c_backend.py drives all C file output using output.py's FileOutput context manager.
+      The compiler produces: (1) <output-base>.c -- the main C translation unit containing
+      device struct definitions, all method implementations, attribute getters/setters,
+      event callbacks, and interface method wrappers; (2) <output-base>-struct.h -- the
+      device C struct definition (generate_structfile), included by the .c file and
+      external consumers; (3) <output-base>-protos.c -- forward declarations
+      (generate_protofile); (4) optionally <output-base>.xml -- register layout
+      (info_backend.py, --info flag); (5) optionally <output-base>.dwo -- DML debug
+      info (g_backend.py, -g flag). All text is written via output.out() which tracks
+      indentation and emits #line directives (unless --noline is set) so the C compiler
+      maps back to DML source lines. The --coverity flag inserts Synopsys Coverity
+      annotation comments to suppress false positives.
+
+  - question: "How does DMLC's AI-friendly diagnostics module (ai_diagnostics.py) integrate with the rest of the compiler?"
+    expected_output: >
+      ai_diagnostics.py hooks into the existing error reporting pipeline without
+      modifying the core. When --ai-json <file> is passed, dmlc.py instantiates an
+      AIFriendlyLogger and registers it. logging.py's report() function checks via
+      ai_diagnostics.is_ai_logging_enabled() and, if true, calls
+      ai_logger.log_message(logmessage) for every diagnostic. The AIFriendlyLogger
+      accumulates AIDiagnostic objects, each containing type (error/warning), code,
+      message text, category (one of: syntax, type_mismatch, undefined_symbol,
+      import_error, template_resolution, duplicate_definition, deprecation_warnings),
+      location dict (file/line from the Site), and fix_suggestions list. At the end of
+      compilation, dmlc.py calls ai_logger.export_json(path), which writes the full
+      schema as JSON: format_version "1.0", generator "dmlc-ai-diagnostics",
+      compilation_summary (input_file, total_errors, total_warnings, success bool), and
+      the diagnostics array. The module is imported lazily so it has no runtime cost
+      when disabled.
+
+  - question: "How does DMLC perform type checking and what is the types.py type system?"
+    expected_output: >
+      types.py (~1528 lines) defines the DMLType hierarchy used throughout the compiler.
+      Base types include TInt (signed/unsigned integers with bit width), TFloat, TBool,
+      TVoid, TPtr (pointer), TArray, TStruct, TLayout (memory-layout struct), TBitfields,
+      TNamed (typedef reference), TFunction, and endian integer variants. The realtype()
+      function resolves TNamed through the typedef chain. Type checking occurs in multiple
+      phases: in structure.py when building the object tree (check_types()); in ctree.py
+      via assert_type() and comparable_types() during IR construction; and in codegen.py
+      when generating method calls and assignments. const qualifiers are tracked on type
+      objects and propagate through operations. Bitfield and endian integer types have
+      special coercion rules. Type errors raise ETYPE or ECAST (from messages.py).
+      The symtab.py symbol table associates names to typed Symbol objects within each
+      scope (Symtab class), with MethodParamScope for method parameter lookup.
+
+  - question: "What does the toplevel.py module do and how does it manage file parsing and imports?"
+    expected_output: >
+      toplevel.py (~458 lines) is responsible for everything up to and including
+      producing the AST. Its main entry point is parse_main_file(), which: (1) reads the
+      input file and uses a regex (has_version / check_version) to detect the 'dml X.Y;'
+      version declaration; (2) calls get_parser(version) to retrieve or build a cached
+      PLY parser (lexer + LALR grammar) for that version; (3) calls produce_dmlast() which
+      invokes the parser on the file content, yielding a list of top-level AST nodes;
+      (4) processes import statements by recursively calling produce_dmlast() on each
+      imported file, searching the -I include paths; (5) handles the DMLC_DUMP_INPUT_FILES
+      feature by collecting all source files into a bz2 tarball. Parser objects are cached
+      in the parsers dict keyed by version tuple. PLY's generated parse table is stored as
+      dml.dml12_parsetab / dml.dml14_parsetab for fast reuse. Pragma handling and
+      version warnings ('version_warning') also live here.
+
+  - question: "How does DMLC generate C code for device attributes and how does attribute serialization work?"
+    expected_output: >
+      Attribute C code generation is handled by c_backend.py. For each Attribute object
+      in the device tree, generate_attribute_common() emits: a getter C function
+      (generate_attr_getter) that calls the DML attribute's get() method and converts
+      the return value to attr_value_t, and a setter C function (generate_attr_setter)
+      that converts the incoming attr_value_t and calls the DML set() method.
+      register_attribute() emits a SIM_register_typed_attribute() call in the device
+      init function, binding the name, getter, setter, and attribute flags (obtained from
+      get_attr_flags(), which encodes the configuration mode: required, optional, pseudo,
+      none). The conversion between DML types and attr_value_t is handled by serialize.py,
+      which defines map_dmltype_to_attrtype() and generates serialize/deserialize helper
+      functions for complex types. For 'saved' variables (checkpointable state), the
+      compiler automatically generates an attribute wrapping each saved variable via the
+      same mechanism.
+
+  - question: "What utility scripts exist at the project root and what are they used for?"
+    expected_output: >
+      The project root contains several Python utility scripts: copy_h.py (copies
+      generated header files as part of the build); generate_env.py (generates
+      environment setup scripts); generate_parsetabs.py (pre-generates PLY parse tables
+      to avoid runtime table generation overhead); deprecations_to_md.py,
+      dmlcomments_to_md.py, grammar_to_md.py, messages_to_md.py, porting_to_md.py,
+      provisional_to_md.py (documentation generators that extract information from source
+      files and emit Markdown for the doc/ pages); md_to_github.py (transforms Markdown
+      for GitHub rendering); validate_md_links.py (checks for broken links in
+      documentation); dmlast.py (standalone AST inspection utility); run_unit_tests.py
+      (standalone test runner entry point); run_dmlc.sh (shell wrapper to invoke dmlc
+      with correct environment paths); verify_ai_diagnostics.sh (integration test for
+      the AI diagnostics JSON output); and py/port_dml.py / py/dead_dml_methods.py
+      (migration tools for porting DML 1.2 code to 1.4).

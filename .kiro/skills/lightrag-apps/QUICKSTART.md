@@ -71,7 +71,7 @@ Works out of the box with GitHub Copilot — no configuration needed!
 
 ```bash
 # Set environment variable
-export LLM_MODEL="gpt-4o-mini"
+export LLM_MODEL="gpt-5-mini"
 uv run --directory {baseDir} spec-graph index --repo /path/to/project
 ```
 

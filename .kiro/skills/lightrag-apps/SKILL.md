@@ -164,7 +164,7 @@ uv run --directory {baseDir} spec-graph index --repo /full/path/to/project
 **GitHub Copilot not working**
 - Ensure you have an active GitHub Copilot license
 - Check that you're signed in to GitHub in your IDE
-- Try using a different model by setting the `LLM_MODEL` environment variable, for example: `LLM_MODEL=gpt-4o-mini`
+- Try using a different model by setting the `LLM_MODEL` environment variable, for example: `LLM_MODEL=gpt-5-mini`
 
 ## Output Files
 
