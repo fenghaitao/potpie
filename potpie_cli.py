@@ -1802,7 +1802,7 @@ async def _list_projects(user_id: str, output_json: bool = False):
         last_id = _get_last_project()
 
         if output_json:
-            console.print(
+            print(
                 json.dumps(
                     [
                         {
@@ -1810,7 +1810,7 @@ async def _list_projects(user_id: str, output_json: bool = False):
                             "repo_name": p.repo_name,
                             "branch_name": p.branch_name,
                             "status": p.status.value,
-                            "repo_path": getattr(p, "repo_path", "") or "",
+                            "repo_path": getattr(p, "repo_path", ""),
                             "is_last_used": bool(last_id and p.id == last_id),
                         }
                         for p in project_rows
@@ -1838,6 +1838,7 @@ async def _list_projects(user_id: str, output_json: bool = False):
         table.add_column("Project ID", style="green", width=38, no_wrap=True)
         table.add_column("Repository", style="cyan", width=28)
         table.add_column("Branch", style="blue", width=14)
+        table.add_column("Repo Path", style="dim")
         table.add_column("Status", style="magenta", width=14)
 
         status_emoji = {
@@ -1854,12 +1855,14 @@ async def _list_projects(user_id: str, output_json: bool = False):
             sv = (project.status.value or "").upper()
             emoji = status_emoji.get(sv, "❓")
             mark = " * " if last_id and project.id == last_id else ""
+            repo_path = getattr(project, "repo_path", "")
             table.add_row(
                 mark,
                 project.id,
                 project.repo_name,
                 project.branch_name or "—",
                 f"{emoji} {project.status.value}",
+                repo_path,
             )
 
         console.print(table)

@@ -229,6 +229,7 @@ class ProjectResource(BaseResource):
                     repo_name=p["repo_name"],
                     branch_name=p.get("branch_name", ""),
                     status=ProjectStatus.from_string(p.get("status", "error")),
+                    repo_path=p.get("repo_path"),
                 )
                 for p in projects
             ]

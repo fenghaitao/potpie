@@ -184,6 +184,7 @@ class ProjectService:
                 "repo_name": project.repo_name,
                 "branch_name": project.branch_name,
                 "status": project.status,
+                "repo_path": project.repo_path,
             }
             project_list.append(project_dict)
         return project_list
