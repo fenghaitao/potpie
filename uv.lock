@@ -2951,7 +2951,7 @@ wheels = [
 [[package]]
 name = "ports-allocator"
 version = "0.1.0"
-source = { git = "https://github.com/intel-sandbox/ports-allocator.git#752a27becacab353e6ff1e5b02e00beb335d7336" }
+source = { git = "https://github.com/intel-sandbox/ports-allocator.git#def344bc8ffd8b573d51bc40c52c0697b2bcbbb0" }
 dependencies = [
     { name = "click" },
 ]
