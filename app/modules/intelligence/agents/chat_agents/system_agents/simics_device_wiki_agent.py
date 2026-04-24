@@ -6,16 +6,24 @@ device (DEVICE, BANK, REGISTER, FIELD, PORT, CONNECT, EVENT, TEMPLATE, METHOD
 nodes and their CONTAINS / EXTENDS / IMPORTS / REFERENCES edges) and then uses
 an LLM to produce a set of focused Markdown wiki pages.
 
-Generated pages (written to .repowiki/en/content/Simics Device/<name>/):
-  1. Overview and System Architecture  (with bank list, interfaces, main features)
-  2. Input Interfaces (PORT)
-  3. Output Interfaces (CONNECT)
-  4. Register Banks
-  5. Event Handlers
-  6. Feature: <template>  (one page per device-level template)
-  7. Hardware-Software Interaction Workflows
-  8. Active Registers with Side-Effects
-  9. Method Call Graphs and Implementation Details
+Method call graph analysis (REFERENCES edges) is used internally to identify
+hardware features and enrich page content — it is NOT a separate wiki page.
+
+Wiki structure mirrors Intel IP Hardware Abstract Specification (HAS) conventions:
+  1. Overview and Functional Description  (purpose, block diagram, feature list)
+  2. Architecture and System Context      (data paths, clock/reset domains, hierarchy)
+  3. Interfaces — Input (PORT)            (signal list, protocol, timing)
+  4. Interfaces — Output (CONNECT)        (signal list, protocol, timing)
+  5. Register Description                 (register map, bit-field tables, access types)
+  6. Functional Flows and Use Cases       (init, power-on, interrupt, DMA sequences)
+  7. Power Management                     (power states, sequences, clock/reset domains)
+  8. Error Handling                       (error conditions, status registers, recovery)
+  9. Sideband Bus Implementation          (GPSB/PMSB opcode catalogue, per-opcode flows)
+ 10. Feature: <name>  (one page per identified hardware feature)
+ 11. Active Registers and Side-Effects    (registers with DML callbacks)
+ 12. Hardware-Software Programming Guide  (driver init → runtime → shutdown)
+
+All pages are written to .repowiki/en/content/Simics Device/<device_name>/
 """
 
 import re
@@ -82,8 +90,7 @@ class DeviceGraphData:
     register_methods: List[Dict[str, Any]] = field(default_factory=list)
     # Registers with direct or field-level METHOD implementations (side-effect registers)
     active_registers: List[Dict[str, Any]] = field(default_factory=list)
-    # Sideband (GPSB/PMSB) PORT nodes — ports whose name or implemented interface
-    # matches 'gpsb' or 'pmsb'; includes methods and opcode-related info
+    # Sideband (GPSB/PMSB) PORT nodes
     sideband_ports: List[Dict[str, Any]] = field(default_factory=list)
     # Sideband CONNECT nodes (device-initiated sideband transactions)
     sideband_connects: List[Dict[str, Any]] = field(default_factory=list)
@@ -91,6 +98,13 @@ class DeviceGraphData:
     imported_files: List[str] = field(default_factory=list)
     # Device entry file path
     entry_file: str = ""
+    # Power-management related nodes: registers/ports/events whose name contains
+    # power-state keywords (pwrgd, pwr_ok, power, pm_, q_channel, etc.)
+    power_nodes: List[Dict[str, Any]] = field(default_factory=list)
+    # Error/status registers: registers whose name contains error/status keywords
+    error_registers: List[Dict[str, Any]] = field(default_factory=list)
+    # Reset-related nodes: ports/connects/events/registers related to reset signals
+    reset_nodes: List[Dict[str, Any]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -540,6 +554,65 @@ class SimicsDeviceWikiAgent(ChatAgent):
                 ),
             })
 
+        # 12. Power-management nodes: registers/ports/events with power-state keywords
+        _PM_PATTERNS = ["pwrgd", "pwr_ok", "power", "pm_", "q_channel", "qchannel",
+                        "p_state", "c_state", "d_state", "vcc", "vdd", "voltage",
+                        "freq", "dvfs", "workpoint", "wp_", "fivr", "pma"]
+
+        def _is_power(name: str) -> bool:
+            low = (name or "").lower()
+            return any(p in low for p in _PM_PATTERNS)
+
+        for p_entry in data.ports:
+            if _is_power(p_entry["name"]):
+                data.power_nodes.append({"kind": "PORT", **p_entry})
+        for c_entry in data.connects:
+            if _is_power(c_entry["name"]):
+                data.power_nodes.append({"kind": "CONNECT", **c_entry})
+        for e_entry in data.events:
+            if _is_power(e_entry["name"]):
+                data.power_nodes.append({"kind": "EVENT", **e_entry})
+        for b in data.banks:
+            for r in b.get("registers", []):
+                if _is_power(r.get("name", "")):
+                    data.power_nodes.append({"kind": "REGISTER", "bank": b["name"], **r})
+
+        # 13. Error/status registers: registers whose name contains error/status keywords
+        _ERR_PATTERNS = ["error", "err_", "_err", "status", "sts_", "_sts", "fault",
+                         "fail", "overflow", "underflow", "timeout", "parity", "ecc",
+                         "correctable", "uncorrectable", "fatal", "nonfatal"]
+
+        def _is_error(name: str) -> bool:
+            low = (name or "").lower()
+            return any(p in low for p in _ERR_PATTERNS)
+
+        for b in data.banks:
+            for r in b.get("registers", []):
+                if _is_error(r.get("name", "")):
+                    data.error_registers.append({"bank": b["name"], **r})
+
+        # 14. Reset-related nodes: ports/connects/events/registers related to reset
+        _RST_PATTERNS = ["reset", "rst_", "_rst", "pltrst", "pwrgd", "cold_reset",
+                         "warm_reset", "srst", "hrst", "por_"]
+
+        def _is_reset(name: str) -> bool:
+            low = (name or "").lower()
+            return any(p in low for p in _RST_PATTERNS)
+
+        for p_entry in data.ports:
+            if _is_reset(p_entry["name"]):
+                data.reset_nodes.append({"kind": "PORT", **p_entry})
+        for c_entry in data.connects:
+            if _is_reset(c_entry["name"]):
+                data.reset_nodes.append({"kind": "CONNECT", **c_entry})
+        for e_entry in data.events:
+            if _is_reset(e_entry["name"]):
+                data.reset_nodes.append({"kind": "EVENT", **e_entry})
+        for b in data.banks:
+            for r in b.get("registers", []):
+                if _is_reset(r.get("name", "")):
+                    data.reset_nodes.append({"kind": "REGISTER", "bank": b["name"], **r})
+
         return data
 
     # ------------------------------------------------------------------
@@ -570,7 +643,7 @@ class SimicsDeviceWikiAgent(ChatAgent):
             lines.append(f"  **`{short}`**:\n  ```dml\n{code}\n  ```\n")
         return "\n".join(lines)
 
-    # ── Page 1: Overview and Architecture ───────────────────────────────────
+    # ── Page 1: Overview and Functional Description (HAS §1-2) ─────────────
 
     def _prompt_overview(self, d: DeviceGraphData) -> str:
         dev = d.device
@@ -582,13 +655,11 @@ class SimicsDeviceWikiAgent(ChatAgent):
         imported = "\n".join(f"  - `{f}`" for f in d.imported_files)
         dev_code = self._truncate(dev.text, 2000) if dev else ""
 
-        # Bank names list
         bank_names = "\n".join(
-            f"  - `{self._short(b['name'])}`  ({b.get('file', '')}:{b.get('start_line', '')})"
+            f"  - `{self._short(b['name'])}`  ({b.get('file', '')})"
             for b in d.banks
         ) or "  *(none)*"
 
-        # Input interface names (PORTs + their implement interfaces)
         port_lines = []
         for p in d.ports:
             impls = ", ".join(
@@ -600,7 +671,6 @@ class SimicsDeviceWikiAgent(ChatAgent):
             )
         input_interfaces = "\n".join(port_lines) or "  *(none)*"
 
-        # Output interface names (CONNECTs + their extend interfaces)
         connect_lines = []
         for c in d.connects:
             ifaces = ", ".join(
@@ -612,7 +682,6 @@ class SimicsDeviceWikiAgent(ChatAgent):
             )
         output_interfaces = "\n".join(connect_lines) or "  *(none)*"
 
-        # Main features: templates + ports + events summarised as bullets
         feature_bullets: List[str] = []
         for t in d.device_templates:
             feature_bullets.append(f"  - `{self._short(t.name)}` (template)")
@@ -622,10 +691,13 @@ class SimicsDeviceWikiAgent(ChatAgent):
             feature_bullets.append(f"  - EVENT `{self._short(e['name'])}`")
         features_summary = "\n".join(feature_bullets) or "  *(infer from child nodes)*"
 
-        return f"""You are an expert hardware-software co-design documentation writer.
+        return f"""You are a Simics device simulator developer and hardware IP expert writing documentation
+in the style of Intel IP Hardware Abstract Specifications (HAS).
 
-Generate a comprehensive **Overview and System Architecture** wiki page in Markdown for
-the Simics DML device model described below.  Base all claims strictly on the provided data.
+Generate a comprehensive **Overview and Functional Description** wiki page in Markdown
+for the Simics DML device model described below.  Base all claims strictly on the
+provided data.  This page corresponds to HAS sections 1 (Introduction) and 2
+(Functional Description).
 
 ## Device Information
 - **Name:** `{dev.name if dev else "unknown"}`
@@ -635,13 +707,13 @@ the Simics DML device model described below.  Base all claims strictly on the pr
 {dev_code}
 ```
 
-## Register Banks
+## Register Banks (functional blocks)
 {bank_names}
 
-## Input Interfaces (PORT)
+## Input Interfaces (PORT — signals received by this device)
 {input_interfaces}
 
-## Output Interfaces (CONNECT)
+## Output Interfaces (CONNECT — signals driven by this device)
 {output_interfaces}
 
 ## Main Features (templates / ports / events)
@@ -657,26 +729,116 @@ the Simics DML device model described below.  Base all claims strictly on the pr
 {imported if imported else "  *(none)*"}
 
 ---
-Write the wiki page now.  Required sections:
-1. **Introduction** — what hardware component this device models, its role in the system
-2. **System Architecture Diagram** — Mermaid `flowchart TD` showing:
-   DEVICE → BANK nodes, DEVICE → PORT nodes, DEVICE → CONNECT nodes,
-   DEVICE → EVENT nodes, key TEMPLATE nodes the device extends
-3. **Register Banks** — list each bank name with a one-line description of its purpose
-4. **Interfaces** — list each input (PORT) and output (CONNECT) interface and what protocol/standard it implements
-5. **Implemented Features** — bullet list of high-level hardware features inferred from
-   the templates extended, ports, events, and child nodes
-6. **Component Overview Table** — columns: Component | Type | Description
-7. **Source File Map** — table: File | Role
-8. Brief **Summary**
+Write the wiki page now.  Required sections (follow HAS conventions):
+
+1. **Introduction** — what physical hardware IP this device models, its role in the
+   platform, and the scope of the simulation model (what is and is not modeled)
+2. **Functional Overview** — paragraph description of the device's primary functions
+3. **Feature List** — bullet list of all hardware features implemented by this model
+4. **Block Diagram** — Mermaid `flowchart TD` showing:
+   - DEVICE node at the top
+   - BANK nodes (functional sub-blocks) below the device
+   - PORT nodes (inputs, left side) and CONNECT nodes (outputs, right side)
+   - EVENT nodes and key TEMPLATE nodes
+   - Use descriptive labels, not just symbol names
+5. **Signal Summary Table** — columns: Signal Name | Direction | Interface Type | Description
+   (list all PORTs as inputs and all CONNECTs as outputs)
+6. **Functional Block Summary** — table: Block (Bank) | Purpose | Key Registers
+7. **Source File Map** — table: File | Role / Contents
+8. **Simulation Scope** — what aspects of the real hardware are modeled vs. stubbed
 
 IMPORTANT:
 - Use raw Markdown, no ```markdown fences.
 - If a Mermaid node label contains `()` or spaces, wrap in double-quotes.
 - Cite sources as: *Sources: [filename.dml:N]()*
+- Write in the precise, technical style of an Intel HAS document.
 """
 
-    # ── Page 2: Input Interfaces (PORT) ─────────────────────────────────────
+    # ── Page 2: Architecture and System Context (HAS §3) ────────────────────
+
+    def _prompt_architecture(self, d: DeviceGraphData) -> str:
+        """HAS §3 — Architecture: data paths, clock/reset domains, hierarchy."""
+        dev = d.device
+        dev_code = self._truncate(dev.text, 1500) if dev else ""
+
+        # Summarise banks with their register counts
+        bank_summary = "\n".join(
+            f"  - `{self._short(b['name'])}`: {len(b.get('registers', []))} register(s)"
+            for b in d.banks
+        ) or "  *(none)*"
+
+        # Reset-related nodes
+        reset_summary = "\n".join(
+            f"  - [{n['kind']}] `{self._short(n.get('name',''))}`"
+            for n in d.reset_nodes[:20]
+        ) or "  *(none identified)*"
+
+        # Power-related nodes
+        power_summary = "\n".join(
+            f"  - [{n['kind']}] `{self._short(n.get('name',''))}`"
+            for n in d.power_nodes[:20]
+        ) or "  *(none identified)*"
+
+        # Template hierarchy
+        tmpl_summary = "\n".join(
+            f"  - `{self._short(t.name)}`  ({t.file_path})"
+            for t in d.device_templates
+        ) or "  *(none)*"
+
+        imported = "\n".join(f"  - `{f}`" for f in d.imported_files) or "  *(none)*"
+
+        return f"""You are a Simics device simulator developer and hardware IP expert writing documentation
+in the style of Intel IP Hardware Abstract Specifications (HAS).
+
+Generate a comprehensive **Architecture and System Context** wiki page in Markdown.
+This page corresponds to HAS section 3 (Architecture / Block Diagram).
+
+## Device: `{dev.name if dev else "unknown"}`
+```dml
+{dev_code}
+```
+
+## Functional Blocks (Register Banks)
+{bank_summary}
+
+## Template Hierarchy (inherited behaviour)
+{tmpl_summary}
+
+## Reset-Related Signals and Registers
+{reset_summary}
+
+## Power-Related Signals and Registers
+{power_summary}
+
+## Imported Files (dependency graph)
+{imported}
+
+---
+Required sections (follow HAS conventions):
+
+1. **System Context Diagram** — Mermaid `flowchart TD` showing:
+   - This device in the centre
+   - Connected upstream components (via CONNECT interfaces)
+   - Connected downstream components (via PORT interfaces)
+   - Clock and reset domains (infer from reset/power node names)
+   - Label each arrow with the interface/protocol name
+2. **Internal Architecture Diagram** — Mermaid `flowchart TD` showing:
+   - Each register bank as a sub-block
+   - Data flow between banks (infer from register names and template relationships)
+   - Key state machines (FSMs) identified from bank/register names
+3. **Clock and Reset Domains** — table: Domain Name | Source Signal | Affected Blocks
+   (infer from reset_nodes and power_nodes)
+4. **Template Inheritance Hierarchy** — describe what each extended template contributes
+   to the device's behaviour
+5. **Data Path Description** — narrative description of how data flows through the device
+   from input interfaces through internal processing to output interfaces
+6. **State Machine Overview** — list all FSMs identified (from bank/register names
+   containing 'fsm', 'state', 'seq'), their states, and transitions
+
+IMPORTANT: raw Markdown, no ```markdown fences, cite sources, HAS writing style.
+"""
+
+    # ── Page 3: Input Interfaces (PORT) — HAS §4 ────────────────────────────
 
     def _prompt_input_interfaces(self, d: DeviceGraphData) -> str:
         if not d.ports:
@@ -690,33 +852,43 @@ IMPORTANT:
                 f"### PORT `{self._short(p['name'])}`\n"
                 f"- **Full symbol:** `{p['name']}`\n"
                 f"- **File:** `{p['file']}`\n"
-                f"- **Implements:** {impls or '*(none)*'}\n"
+                f"- **Implements interface:** {impls or '*(none)*'}\n"
                 f"- **Source:**\n```dml\n{self._truncate(p['text'], 1200)}\n```\n"
                 f"- **Methods:**\n{self._method_block(p['methods'])}"
             )
-        return f"""You are an expert hardware-software co-design documentation writer.
+        return f"""You are a Simics device simulator developer and hardware IP expert writing documentation
+in the style of Intel IP Hardware Abstract Specifications (HAS).
 
-Generate a comprehensive **Input Interfaces** wiki page in Markdown.
-This section documents all PORT nodes of the device, which represent the input
-interfaces through which other devices or software can interact with this device.
+Generate a comprehensive **Interfaces — Input Signals (PORT)** wiki page in Markdown.
+This page corresponds to HAS section 4 (Interface Description — Inputs).
+PORT nodes in DML represent input interfaces: signals or buses that other components
+drive into this device.
 
 {chr(10).join(sections)}
 
 ---
-Required sections:
-1. **Overview** — purpose of device input interfaces in DML, how they expose functionality
-2. **Interface Summary Table** — columns: Port Name | Implemented Interface | Key Methods
-3. **Per-Port Details** — for each port:
-   a. Purpose and role
-   b. Implemented interface description (what contract does it fulfill)
-   c. Method descriptions with inputs/outputs/side-effects
-   d. Sequence diagram for the most important interaction flow
-4. **Software Usage Patterns** — how software/other devices call into these ports
+Required sections (follow HAS signal-description conventions):
 
-IMPORTANT: raw Markdown, no ```markdown fences, cite sources.
+1. **Overview** — role of input interfaces in the device's operation; how they are
+   connected in a Simics platform configuration
+2. **Input Signal Summary Table** — columns:
+   Signal Name | Interface Type | Active Level | Description | Source Component
+   (infer active level and source from signal name and implemented interface)
+3. **Per-Port Details** — for each PORT:
+   a. **Signal Description** — what physical signal or bus this models
+   b. **Interface Contract** — what the implemented interface requires (protocol)
+   c. **Timing / Sequencing** — when this signal is expected to be asserted
+      relative to other signals (infer from method callbacks and register names)
+   d. **Method Callbacks** — what the device does when the signal is asserted/deasserted
+      (document each method: trigger condition → internal action → side effects)
+   e. **Sequence Diagram** — Mermaid `sequenceDiagram` for the most important flow
+4. **Signal Dependency Matrix** — table showing which input signals affect which
+   internal registers or state machines
+
+IMPORTANT: raw Markdown, no ```markdown fences, cite sources, HAS writing style.
 """
 
-    # ── Page 3: Output Interfaces (CONNECT) ─────────────────────────────────
+    # ── Page 4: Output Interfaces (CONNECT) — HAS §4 ────────────────────────
 
     def _prompt_output_interfaces(self, d: DeviceGraphData) -> str:
         if not d.connects:
@@ -734,36 +906,43 @@ IMPORTANT: raw Markdown, no ```markdown fences, cite sources.
                 f"- **Source:**\n```dml\n{self._truncate(c['text'], 1200)}\n```\n"
                 f"- **Methods:**\n{self._method_block(c['methods'])}"
             )
-        return f"""You are an expert hardware-software co-design documentation writer.
+        return f"""You are a Simics device simulator developer and hardware IP expert writing documentation
+in the style of Intel IP Hardware Abstract Specifications (HAS).
 
-Generate a comprehensive **Output Interfaces (Connects)** wiki page in Markdown.
-CONNECT nodes represent the outbound connections this device makes to other devices
-or buses — its dependencies on the external world.
+Generate a comprehensive **Interfaces — Output Signals (CONNECT)** wiki page in Markdown.
+This page corresponds to HAS section 4 (Interface Description — Outputs).
+CONNECT nodes in DML represent output interfaces: signals or buses that this device
+drives to other components.
 
 {chr(10).join(sections)}
 
 ---
-Required sections:
-1. **Overview** — role of CONNECT nodes, how the device communicates externally
-2. **Connection Summary Table** — columns: Connect Name | Target Interface | Purpose
-3. **Per-Connect Details** — for each connect: purpose, target system, key methods
-4. **System Connectivity Diagram** — Mermaid `flowchart TD` with device and its connections
+Required sections (follow HAS signal-description conventions):
 
-IMPORTANT: raw Markdown, no ```markdown fences, cite sources.
+1. **Overview** — role of output interfaces; how this device drives other components
+2. **Output Signal Summary Table** — columns:
+   Signal Name | Interface Type | Active Level | Description | Destination Component
+3. **Per-Connect Details** — for each CONNECT:
+   a. **Signal Description** — what physical signal or bus this models
+   b. **Target Interface** — what the connected component expects
+   c. **Assertion Conditions** — when and why this device asserts the signal
+      (infer from method callbacks and register names)
+   d. **Method Callbacks** — what triggers the device to drive this signal
+   e. **Sequence Diagram** — Mermaid `sequenceDiagram` for the most important flow
+4. **System Connectivity Diagram** — Mermaid `flowchart TD` with device and all outputs
+5. **Output Signal Dependency Matrix** — which internal registers/events trigger each output
+
+IMPORTANT: raw Markdown, no ```markdown fences, cite sources, HAS writing style.
 """
 
-    # ── Page 4: Register Banks ───────────────────────────────────────────────
+    # ── Page 5: Register Description (HAS §5) ───────────────────────────────
 
     def _prompt_register_banks(self, d: DeviceGraphData) -> str:
-        """Build the Register Banks prompt with a character budget guard.
+        """Build the Register Description prompt — HAS §5 style with bit-field tables.
 
         Strategy:
-          1. Always emit a compact register-name list for EVERY bank so the LLM
-             has full structural coverage regardless of size.
-          2. Then emit detailed register blocks (source + fields + methods) only
-             while the running character count stays under _REGISTER_DATA_BUDGET.
-          3. Once the budget is exhausted a truncation notice is appended and
-             no further detail is emitted.
+          1. Always emit a compact register-name list for EVERY bank.
+          2. Emit detailed register blocks (source + fields + methods) budget-gated.
         """
         if not d.banks:
             return ""
@@ -776,7 +955,6 @@ IMPORTANT: raw Markdown, no ```markdown fences, cite sources.
             reg_names = [self._short(r["name"]) for r in b.get("registers", [])]
             total_regs = len(reg_names)
 
-            # --- Compact summary (always included, small) ---
             name_list = ", ".join(f"`{n}`" for n in reg_names)
             compact = (
                 f"### BANK `{self._short(b['name'])}`\n"
@@ -790,8 +968,6 @@ IMPORTANT: raw Markdown, no ```markdown fences, cite sources.
             if budget_exhausted:
                 continue
 
-            # --- Bank methods only (bank source text is intentionally omitted —
-            #     bank declarations are typically very large and low-information) ---
             if b.get("methods"):
                 bank_methods = "- **Bank methods:**\n" + self._method_block(b["methods"])
                 if len(bank_methods) <= budget:
@@ -802,12 +978,10 @@ IMPORTANT: raw Markdown, no ```markdown fences, cite sources.
                     sections.append("*(bank methods omitted — token budget reached)*\n")
                     continue
 
-            # --- Detailed register blocks (budget-gated) ---
             for r in b.get("registers", []):
                 fld_names = ", ".join(
                     f"`{self._short(f['name'])}`" for f in r.get("fields", [])
                 )
-                # Compact register line (always cheap)
                 compact_reg = (
                     f"  - **`{self._short(r['name'])}`**"
                     + (f" — fields: {fld_names}" if fld_names else "")
@@ -816,7 +990,6 @@ IMPORTANT: raw Markdown, no ```markdown fences, cite sources.
                 sections.append(compact_reg)
                 budget -= len(compact_reg)
 
-                # Method callbacks — include only if budget allows
                 for m in r.get("methods", []):
                     method_text = self._truncate(m.get("text", ""), 250)
                     mline = (
@@ -843,29 +1016,45 @@ IMPORTANT: raw Markdown, no ```markdown fences, cite sources.
                 )
 
         data_block = "\n".join(sections)
-        return f"""You are an expert hardware-software co-design documentation writer.
+        return f"""You are a Simics device simulator developer and hardware IP expert writing documentation
+in the style of Intel IP Hardware Abstract Specifications (HAS).
 
-Generate a comprehensive **Register Banks** wiki page in Markdown.
+Generate a comprehensive **Register Description** wiki page in Markdown.
+This page corresponds to HAS section 5 (Register Description / Register Map).
+
 Each BANK represents an address space of the device's register map.
-Registers are the HW/SW interface — software reads and writes registers to control
-and observe device behaviour.
+Registers are the primary hardware-software interface — software reads and writes
+registers to control and observe device behaviour.
 
 {data_block}
 
 ---
-Required sections:
-1. **Overview** — purpose of the register map, addressing model
-2. **Bank Summary Table** — columns: Bank | Register Count | Purpose
-3. **Per-Bank Register Map Table** — columns: Register | Fields | Access | Description
-4. **Field Details** — for registers with non-trivial fields, document each field's
-   bit range (if discernible), meaning, and reset value if known
-5. **Register Access Behaviour** — for each register/method callback, describe the
-   semantics (e.g., `write` callback side-effects, `read` return value)
+Required sections (follow HAS register-description conventions):
 
-IMPORTANT: raw Markdown, no ```markdown fences, cite sources.
+1. **Overview** — purpose of the register map, addressing model, base address
+   conventions used in the simulation
+2. **Register Map Summary** — table: Bank | Base Offset | Register Count | Purpose
+3. **Per-Bank Register Map** — for each bank, a table:
+   | Offset | Register Name | Access Type | Reset Value | Description |
+   (Access types: RO = Read-Only, RW = Read-Write, WO = Write-Only,
+    W1C = Write-1-to-Clear, RW1C, RC = Read-to-Clear)
+   Infer access type from DML method callbacks: read callback → RO or RC,
+   write callback → WO or RW, after_write → RW with side-effects.
+   If no callback → RW (plain storage).
+4. **Bit-Field Tables** — for registers with named fields, provide:
+   | Bit(s) | Field Name | Access | Reset | Description |
+   (Extract bit positions from field source text where available)
+5. **Register Callback Semantics** — for each register with DML method callbacks:
+   - **Read behaviour** — what the read callback returns / side effects
+   - **Write behaviour** — what the write callback does (state changes, signals, events)
+   - **After-write behaviour** — deferred actions after the write completes
+6. **Register Grouping by Function** — group registers by functional area
+   (e.g., Control Registers, Status Registers, Configuration Registers, Mailbox Registers)
+
+IMPORTANT: raw Markdown, no ```markdown fences, cite sources, HAS writing style.
 """
 
-    # ── Page 5: Event Handlers ───────────────────────────────────────────────
+    # ── Page 6: Functional Flows and Use Cases (HAS §6) ─────────────────────
 
     def _prompt_event_handlers(self, d: DeviceGraphData) -> str:
         if not d.events:
@@ -879,26 +1068,176 @@ IMPORTANT: raw Markdown, no ```markdown fences, cite sources.
                 f"- **Source:**\n```dml\n{self._truncate(e['text'], 1000)}\n```\n"
                 f"- **Event methods:**\n{self._method_block(e['methods'])}"
             )
-        return f"""You are an expert hardware-software co-design documentation writer.
+        return f"""You are a Simics device simulator developer and hardware IP expert writing documentation
+in the style of Intel IP Hardware Abstract Specifications (HAS).
 
-Generate a comprehensive **Event Handlers** wiki page in Markdown.
-EVENT nodes model time-triggered or Simics-event-triggered behaviours (e.g., DMA
-completions, timer expirations, interrupt posting).
+Generate a comprehensive **Functional Flows and Use Cases** wiki page in Markdown.
+This page corresponds to HAS section 6 (Functional Description / Use Cases).
+EVENT nodes model time-triggered or Simics-event-triggered behaviours (e.g., FSM
+state transitions, timer expirations, DMA completions, interrupt posting).
 
 {chr(10).join(sections)}
 
 ---
-Required sections:
-1. **Overview** — role of events in simulation: timing model, event queue
-2. **Event Summary Table** — columns: Event Name | Trigger Condition | Actions
-3. **Per-Event Details** — purpose, trigger mechanism, what the `event()` method does,
-   registers updated, interrupts raised, downstream effects
-4. **Event Timing Diagram** — Mermaid `sequenceDiagram` for the most important event flow
+Required sections (follow HAS functional-flow conventions):
 
-IMPORTANT: raw Markdown, no ```markdown fences, cite sources.
+1. **Overview** — role of events in the simulation timing model; how Simics event
+   queues work; relationship between events and hardware state machines
+2. **Event Summary Table** — columns:
+   Event Name | Trigger Condition | Timing | Actions | Registers Updated
+3. **Functional Flow Diagrams** — for each major use case (power-on, reset, normal
+   operation, error recovery), provide a Mermaid `sequenceDiagram` showing:
+   - SW actions (register writes)
+   - Device internal state transitions (events fired)
+   - Output signal assertions (CONNECT callbacks)
+   - Completion indicators (status register updates)
+4. **Per-Event Details** — for each event:
+   - **Trigger** — what causes this event to be posted (register write, signal, timer)
+   - **Timing** — when it fires relative to the trigger (immediate, delayed, periodic)
+   - **Actions** — what the `event()` method does step by step
+   - **Side Effects** — registers updated, signals asserted, further events posted
+   - **Completion** — how SW knows the event has completed
+5. **State Machine Flows** — for FSM-related events, document the full state transition
+   table: Current State | Event | Next State | Actions
+
+IMPORTANT: raw Markdown, no ```markdown fences, cite sources, HAS writing style.
 """
 
-    # ── Page 6+: Hardware Feature Pages ─────────────────────────────────────
+    # ── Page 7: Power Management (HAS §7) ───────────────────────────────────
+
+    def _prompt_power_management(self, d: DeviceGraphData) -> str:
+        """HAS §7 — Power Management: power states, sequences, clock/reset domains."""
+        if not d.power_nodes and not d.reset_nodes:
+            return ""
+
+        pm_summary = "\n".join(
+            f"  - [{n['kind']}] `{self._short(n.get('name',''))}` "
+            f"({n.get('file','') or n.get('bank','')})"
+            for n in d.power_nodes[:30]
+        ) or "  *(none identified)*"
+
+        rst_summary = "\n".join(
+            f"  - [{n['kind']}] `{self._short(n.get('name',''))}` "
+            f"({n.get('file','') or n.get('bank','')})"
+            for n in d.reset_nodes[:30]
+        ) or "  *(none identified)*"
+
+        # Power-related templates
+        pm_templates = "\n".join(
+            f"  - `{self._short(t.name)}`"
+            for t in d.device_templates
+            if any(kw in (t.name or "").lower()
+                   for kw in ["power", "pm_", "pma", "fivr", "dvfs", "qchannel", "q_channel"])
+        ) or "  *(none)*"
+
+        return f"""You are a Simics device simulator developer and hardware IP expert writing documentation
+in the style of Intel IP Hardware Abstract Specifications (HAS).
+
+Generate a comprehensive **Power Management** wiki page in Markdown.
+This page corresponds to HAS section 7 (Power Management).
+
+## Power-Related Signals and Registers
+{pm_summary}
+
+## Reset-Related Signals and Registers
+{rst_summary}
+
+## Power-Management Templates Extended
+{pm_templates}
+
+---
+Required sections (follow HAS power-management conventions):
+
+1. **Power States** — table: Power State | Description | Entry Condition | Exit Condition
+   (infer from signal names: S0/S3/S5, C-states, D-states, power-good signals)
+2. **Power Sequencing Diagram** — Mermaid `sequenceDiagram` showing:
+   - Power-on sequence: which signals assert in what order
+   - Power-off sequence: which signals deassert in what order
+   - Key register writes required at each step
+3. **Clock and Reset Domain Table** — columns:
+   Domain | Clock Source | Reset Signal | Affected Registers/Banks
+4. **Reset Types and Sequences** — for each reset type (cold, warm, platform, IP):
+   - Trigger condition
+   - Sequence of signal assertions
+   - Register reset values after reset
+   - Recovery sequence
+5. **Power Management Registers** — table: Register | Bank | Purpose | Key Fields
+   (list all power-related registers identified above)
+6. **Q-Channel / Power-Gate Protocol** — if Q-channel signals are present, document
+   the handshake protocol (Q-request → Q-accept → Q-active sequence)
+7. **DVFS / Workpoint Management** — if DVFS registers are present, document the
+   workpoint change flow (request → acknowledge → completion)
+8. **Simulation Notes** — which power states and sequences are modeled vs. stubbed
+
+IMPORTANT: raw Markdown, no ```markdown fences, cite sources, HAS writing style.
+"""
+
+    # ── Page 8: Error Handling (HAS §8) ─────────────────────────────────────
+
+    def _prompt_error_handling(self, d: DeviceGraphData) -> str:
+        """HAS §8 — Error Handling: error conditions, status registers, recovery."""
+        if not d.error_registers:
+            return ""
+
+        err_summary = "\n".join(
+            f"  - REGISTER `{self._short(r.get('name',''))}` "
+            f"(bank: `{r.get('bank','')}`, file: `{r.get('file','')}`)"
+            for r in d.error_registers[:30]
+        )
+
+        # Error-related active registers (have callbacks)
+        active_err = [
+            ar for ar in d.active_registers
+            if any(kw in (ar.get("name","") or "").lower()
+                   for kw in ["error", "err_", "_err", "status", "fault", "fail"])
+        ]
+        active_err_summary = "\n".join(
+            f"  - `{self._short(ar['name'])}` (bank: `{ar.get('bank','')}`) — "
+            f"has {'read' if any(m.get('name','').startswith('read') for m in ar.get('methods',[])) else ''}"
+            f"{'/' if ar.get('methods') else ''}"
+            f"{'write' if any(m.get('name','').startswith('write') or m.get('name','').startswith('after') for m in ar.get('methods',[])) else ''} callbacks"
+            for ar in active_err[:20]
+        ) or "  *(none)*"
+
+        return f"""You are a Simics device simulator developer and hardware IP expert writing documentation
+in the style of Intel IP Hardware Abstract Specifications (HAS).
+
+Generate a comprehensive **Error Handling** wiki page in Markdown.
+This page corresponds to HAS section 8 (Error Handling / Error Reporting).
+
+## Error and Status Registers
+{err_summary}
+
+## Active Error Registers (with DML callbacks)
+{active_err_summary}
+
+---
+Required sections (follow HAS error-handling conventions):
+
+1. **Error Classification** — table: Error Class | Severity | Description | Recovery Action
+   (classify as: Correctable, Uncorrectable Non-Fatal, Uncorrectable Fatal)
+2. **Error Status Register Map** — table:
+   Register | Bank | Bit(s) | Error Condition | Access Type | Clear Method
+   (W1C = Write-1-to-Clear is common for error status bits)
+3. **Error Detection and Reporting Flow** — Mermaid `sequenceDiagram` showing:
+   - Error condition occurs
+   - Status register bit set
+   - Interrupt/signal asserted (if applicable)
+   - SW reads status register
+   - SW clears error (W1C write)
+   - Device resumes normal operation
+4. **Per-Error-Register Details** — for each error register:
+   - Error conditions it captures
+   - How the error is detected (hardware check, timeout, protocol violation)
+   - Interrupt generation (if any)
+   - Recovery procedure
+5. **Error Recovery Sequences** — step-by-step recovery for each error class
+6. **Simulation Notes** — which error conditions are injected/modeled vs. not implemented
+
+IMPORTANT: raw Markdown, no ```markdown fences, cite sources, HAS writing style.
+"""
+
+    # ── Page 9+: Hardware Feature Pages ─────────────────────────────────────
 
     def _prompt_identify_features(self, d: DeviceGraphData) -> str:
         """Return a prompt that asks the LLM to enumerate hardware features.
@@ -923,7 +1262,7 @@ IMPORTANT: raw Markdown, no ```markdown fences, cite sources.
             if c.node_type == "FUNCTION"
         ) or "none"
 
-        return f"""You are a hardware architecture expert analysing a Simics DML device model.
+        return f"""You are a Simics device simulator developer and hardware IP expert analysing a DML device model.
 
 Your task: identify all **distinct hardware features** implemented by this device.
 
@@ -1079,9 +1418,11 @@ List every distinct hardware feature you can identify.  Aim for 3–10 features.
 
         evidence_block = "\n\n".join(evidence[:12]) or "*(no specific matching nodes found)*"
 
-        return f"""You are an expert hardware-software co-design documentation writer.
+        return f"""You are a Simics device simulator developer and hardware IP expert writing documentation
+in the style of Intel IP Hardware Abstract Specifications (HAS).
 
 Generate a **Hardware Feature Wiki Page** in Markdown for the following feature.
+This page corresponds to a HAS sub-section describing one specific hardware capability.
 
 ## Feature: {feature_name}
 {feature_desc}
@@ -1090,24 +1431,29 @@ Generate a **Hardware Feature Wiki Page** in Markdown for the following feature.
 {evidence_block}
 
 ---
-Required sections:
-1. **Feature Overview** — what hardware capability this feature models and its role in
-   the system
+Required sections (follow HAS feature-description conventions):
+
+1. **Feature Overview** — what hardware capability this feature models, its role in
+   the system, and the scope of the simulation (what is and is not modeled)
 2. **Implementation Summary** — which DML nodes (templates, banks, registers, ports,
    events) implement this feature and how they collaborate
-3. **Register / Interface Map** — table: Name | Type | Purpose
-4. **Behaviour Description** — step-by-step description of how the feature operates,
-   including any state machine or interaction sequence
+3. **Register / Interface Map** — table: Name | Type | Access | Purpose
+4. **Functional Description** — step-by-step description of how the feature operates,
+   including any state machine transitions or interaction sequences
 5. **Sequence Diagram** — Mermaid `sequenceDiagram` illustrating the most important
    interaction (SW programming, interrupt flow, DMA descriptor processing, etc.)
 6. **Software Programming Guide** — what a driver/firmware developer must do to use
-   this feature (initialisation, runtime, cleanup)
-7. **Notes / Limitations** — simulation-specific behaviour, unimplemented stubs, etc.
+   this feature:
+   - Initialization sequence (table: Step | Register | Value | Purpose)
+   - Runtime operation
+   - Cleanup / shutdown
+7. **Notes / Limitations** — simulation-specific behaviour, unimplemented stubs,
+   differences from real hardware
 
-IMPORTANT: raw Markdown, no ```markdown fences, cite sources.
+IMPORTANT: raw Markdown, no ```markdown fences, cite sources, HAS writing style.
 """
 
-    # ── SW/HW Interaction Workflows ──────────────────────────────────────────
+    # ── HW/SW Programming Guide (HAS §9) ────────────────────────────────────
 
     def _prompt_hw_sw_interaction(self, d: DeviceGraphData) -> str:
         # Budget for data section: leave ~30K chars for fixed text + instructions
@@ -1180,10 +1526,12 @@ IMPORTANT: raw Markdown, no ```markdown fences, cite sources.
         )
         legacy_block = "\n\n".join(legacy_sections) if legacy_sections else ""
 
-        return f"""You are an expert hardware-software co-design documentation writer.
+        return f"""You are a Simics device simulator developer and hardware IP expert writing documentation
+in the style of Intel IP Hardware Abstract Specifications (HAS).
 
-Generate a comprehensive **Hardware-Software Interaction Workflows** wiki page.
-This is the most important section for firmware/driver developers: it precisely
+Generate a comprehensive **Hardware-Software Programming Guide** wiki page.
+This page corresponds to HAS section 9 (Software Programming Guide / Driver Guide).
+It is the most important section for firmware/driver developers: it precisely
 documents how software reads and writes device registers and what observable
 hardware side-effects result.
 
@@ -1200,26 +1548,28 @@ These registers have DML method callbacks triggered by software access.
 {"## Additional Register Callbacks" + chr(10) + legacy_block if legacy_block else ""}
 
 ---
-Required sections:
+Required sections (follow HAS programming-guide conventions):
+
 1. **Overview** — how software interacts with this device (MMIO, port I/O, DMA,
-   interrupts); summarise the interaction model
-2. **Register Side-Effect Catalogue** — for each active register:
-   - **Trigger:** *SW WRITES/READS register `<name>`*
+   interrupts, sideband); summarise the interaction model
+2. **Initialization Sequence** — ordered table: Step | Register | Value | Purpose
+   (device reset state → required SW initialization steps in order)
+3. **Register Side-Effect Catalogue** — for each active register:
+   - **Register:** `<bank>.<name>`
+   - **Trigger:** *SW WRITES / SW READS*
    - **Side Effect:** what internal state changes, signals asserted, events queued
    - **Observable:** which register or interrupt the SW can monitor for the result
    - Include a Mermaid `sequenceDiagram` for non-trivial flows
-3. **PORT Interface Interactions** — for each port with callbacks: what the callback
+4. **PORT Interface Interactions** — for each port with callbacks: what the callback
    does when the connected interface is invoked
-4. **Interrupt / Event Workflows** — conditions under which the device raises interrupts
+5. **Interrupt / Event Workflows** — conditions under which the device raises interrupts
    and the software handler contract
-5. **Initialisation Sequence** — device reset state, required SW initialisation steps
-   in order (table: Step | Register | Value | Purpose)
 6. **Common Programming Model** — typical driver code sequence (pseudocode):
    init → configure → enable → operate → handle interrupt → shutdown
 7. **Pitfalls and Side-Effect Notes** — non-obvious register interactions, ordering
-   constraints, write-1-clear fields, etc.
+   constraints, write-1-clear fields, registers that must be written in sequence
 
-IMPORTANT: raw Markdown, no ```markdown fences, cite sources.
+IMPORTANT: raw Markdown, no ```markdown fences, cite sources, HAS writing style.
 """
 
     # ── Sideband (GPSB / PMSB) Implementation ───────────────────────────────
@@ -1307,7 +1657,7 @@ IMPORTANT: raw Markdown, no ```markdown fences, cite sources.
         rx_block = "\n\n".join(rx_sections) if rx_sections else "*(no incoming sideband PORTs found)*"
         tx_block = "\n\n".join(tx_sections) if tx_sections else "*(no outgoing sideband CONNECTs found)*"
 
-        return f"""You are an expert hardware-software co-design documentation writer.
+        return f"""You are a Simics device simulator developer and hardware IP expert.
 
 Generate a comprehensive **Sideband Bus Implementation** wiki page in Markdown.
 
@@ -1394,7 +1744,7 @@ IMPORTANT: raw Markdown, no ```markdown fences, cite sources.
 
         reg_block = "\n\n".join(sections)
 
-        return f"""You are an expert hardware-software co-design documentation writer.
+        return f"""You are a Simics device simulator developer and hardware IP expert.
 
 Generate a comprehensive **Active Registers and Side-Effects** wiki page in Markdown.
 
@@ -1455,7 +1805,7 @@ IMPORTANT: raw Markdown, no ```markdown fences, cite sources.
             f"\n*(showing 80 of {len(call_edges)} edges — only non-trivial calls shown)*"
             if len(call_edges) > 80 else ""
         )
-        return f"""You are an expert hardware-software co-design documentation writer.
+        return f"""You are a Simics device simulator developer and hardware IP expert.
 
 Generate a comprehensive **Method Call Graphs and Implementation Details** wiki page.
 
@@ -1480,17 +1830,191 @@ IMPORTANT: raw Markdown, no ```markdown fences, cite sources.
 """
 
     # ------------------------------------------------------------------
+    # Register side-effect analysis
+    # ------------------------------------------------------------------
+
+    async def get_register_side_effects(
+        self,
+        project_id: str,
+        ctx: ChatContext,
+        output_dir: Optional[str] = None,
+    ) -> Dict[str, Dict[str, str]]:
+        """Query the graph for every BANK→REGISTER→FUNCTION/FIELD→FUNCTION hierarchy,
+        ask the LLM to summarise each register's side effects, and write the result
+        to ``<output_dir>/register_side_effect.json``.
+
+        Returns a nested dict::
+
+            {
+                "<bank_name>": {
+                    "<register_name>": "<side-effect summary>",
+                    ...
+                },
+                ...
+            }
+        """
+        import json
+        import os
+
+        pid = {"project_id": project_id}
+        agent = self._build_agent()
+
+        # 1. DEVICE → CONTAINS → BANK
+        bank_rows = self._run_query(
+            """
+            MATCH (d:NODE {repoId: $project_id, type: 'DEVICE'})-[:CONTAINS]->(b:NODE {repoId: $project_id, type: 'BANK'})
+            RETURN b.node_id AS id, b.name AS name
+            ORDER BY b.name
+            """,
+            pid,
+        )
+
+        result: Dict[str, Dict[str, str]] = {}
+
+        for br in bank_rows:
+            bank_id   = br["id"]
+            bank_name = self._short(br["name"])
+
+            # 2. BANK → CONTAINS → REGISTER
+            reg_rows = self._run_query(
+                """
+                MATCH (b:NODE {repoId: $project_id, node_id: $bank_id})-[:CONTAINS]->(r:NODE {repoId: $project_id, type: 'REGISTER'})
+                RETURN r.node_id AS id, r.name AS name, r.text AS text
+                ORDER BY r.name
+                """,
+                {**pid, "bank_id": bank_id},
+            )
+
+            # 3. Skip banks with no registers
+            if not reg_rows:
+                continue
+
+            bank_result: Dict[str, str] = {}
+
+            for rr in reg_rows:
+                reg_id   = rr["id"]
+                reg_name = self._short(rr["name"])
+                reg_text = rr.get("text") or ""
+
+                # 4. REGISTER → CONTAINS → FUNCTION (direct callbacks)
+                func_rows = self._run_query(
+                    """
+                    MATCH (r:NODE {repoId: $project_id, node_id: $reg_id})-[:CONTAINS]->(f:NODE {repoId: $project_id, type: 'FUNCTION'})
+                    RETURN f.name AS name, f.text AS text
+                    ORDER BY f.name
+                    """,
+                    {**pid, "reg_id": reg_id},
+                )
+
+                # 5. REGISTER → CONTAINS → FIELD → CONTAINS → FUNCTION
+                field_func_rows = self._run_query(
+                    """
+                    MATCH (r:NODE {repoId: $project_id, node_id: $reg_id})
+                          -[:CONTAINS]->(fld:NODE {repoId: $project_id, type: 'FIELD'})
+                          -[:CONTAINS]->(fn:NODE  {repoId: $project_id, type: 'FUNCTION'})
+                    RETURN fld.name AS field_name, fn.name AS name, fn.text AS text
+                    ORDER BY fld.name, fn.name
+                    """,
+                    {**pid, "reg_id": reg_id},
+                )
+
+                # Skip registers with no callbacks at all — nothing to summarise
+                if not func_rows and not field_func_rows:
+                    continue
+
+                # Group field functions by field name
+                field_funcs: Dict[str, List[str]] = {}
+                for ffr in field_func_rows:
+                    fname = self._short(ffr.get("field_name") or "")
+                    code  = self._truncate(ffr.get("text") or "", 600)
+                    field_funcs.setdefault(fname, []).append(
+                        f"  method `{self._short(ffr.get('name',''))}`:  \n  ```dml\n{code}\n  ```"
+                    )
+
+                # 6. Build prompt and call LLM
+                direct_block = "\n".join(
+                    f"- method `{self._short(fr.get('name',''))}`:  \n  ```dml\n{self._truncate(fr.get('text',''), 600)}\n  ```"
+                    for fr in func_rows
+                ) or "*(none)*"
+
+                field_block_parts: List[str] = []
+                for field_name, fn_lines in field_funcs.items():
+                    field_block_parts.append(f"**Field `{field_name}`:**\n" + "\n".join(fn_lines))
+                field_block = "\n\n".join(field_block_parts) or "*(none)*"
+
+                prompt = f"""You are a Simics DML device simulator expert analysing register callbacks.
+
+Summarise the **hardware side effects** of the register `{reg_name}` (in bank `{bank_name}`) in ONE concise paragraph (3–6 sentences).
+
+Focus on:
+- What internal device state changes when the register is read or written
+- What signals are asserted or deasserted as a result
+- What downstream events or DMA actions are triggered
+- Any ordering constraints or non-obvious behaviour
+
+Be specific and factual.  Do not repeat the source code verbatim.  Respond with the summary paragraph ONLY — no headings, no preamble.
+
+## Register source
+```dml
+{self._truncate(reg_text, 800)}
+```
+
+## Direct method callbacks (REGISTER → FUNCTION)
+{direct_block}
+
+## Field method callbacks (REGISTER → FIELD → FUNCTION)
+{field_block}
+"""
+                try:
+                    summary = await self._gen_page(agent, prompt, ctx)
+                    summary = summary.strip()
+                except Exception as e:
+                    logger.warning(
+                        "SimicsDeviceWikiAgent.get_register_side_effects: LLM call failed "
+                        "for %s.%s: %s", bank_name, reg_name, e
+                    )
+                    summary = f"(LLM error: {e})"
+
+                bank_result[reg_name] = summary
+
+            if bank_result:
+                result[bank_name] = bank_result
+
+        # 8. Dump to register_side_effect.json in output_dir
+        _out_dir = output_dir or os.environ.get("POTPIE_WIKI_OUTPUT_DIR", ".")
+        os.makedirs(_out_dir, exist_ok=True)
+        out_path = os.path.join(_out_dir, "register_side_effect.json")
+        try:
+            with open(out_path, "w", encoding="utf-8") as _f:
+                json.dump(result, _f, indent=2, ensure_ascii=False)
+            logger.info(
+                "SimicsDeviceWikiAgent: register side effects written to %s "
+                "(%d bank(s), %d register(s))",
+                out_path,
+                len(result),
+                sum(len(v) for v in result.values()),
+            )
+        except OSError as e:
+            logger.warning(
+                "SimicsDeviceWikiAgent: could not write register_side_effect.json: %s", e
+            )
+
+        return result
+
+    # ------------------------------------------------------------------
     # LLM agent wrapper
     # ------------------------------------------------------------------
 
     def _build_agent(self) -> ChatAgent:
         config = AgentConfig(
-            role="Simics Device Model Documentation Specialist",
-            goal="Generate precise, structured wiki documentation for DML device models",
+            role="Simics Device Simulator Developer and Hardware IP Expert",
+            goal="Generate precise, HAS-style wiki documentation for Simics DML device models",
             backstory=(
-                "Expert in Simics DML device modeling language, hardware simulation, "
-                "and technical documentation.  Creates accurate, developer-friendly docs "
-                "grounded in actual source code and graph data."
+                "You are a Simics device simulator developer with deep expertise in DML "
+                "device modeling, hardware IP architecture, and Intel HAS documentation "
+                "conventions.  You write from the perspective of someone who both built "
+                "the simulator and understands the underlying hardware, producing accurate "
+                "documentation grounded in actual source code and graph data."
             ),
             tasks=[
                 TaskConfig(
@@ -1650,11 +2174,14 @@ IMPORTANT: raw Markdown, no ```markdown fences, cite sources.
 
         # ── Step 2: Build static + dynamic page list ─────────────────────────
         pages: List[tuple] = [
-            ("Overview and System Architecture",  self._prompt_overview(data)),
-            ("Input Interfaces (PORT)",            self._prompt_input_interfaces(data)),
-            ("Output Interfaces (CONNECT)",        self._prompt_output_interfaces(data)),
-            ("Register Banks",                     self._prompt_register_banks(data)),
-            ("Event Handlers",                     self._prompt_event_handlers(data)),
+            ("Overview and Functional Description",  self._prompt_overview(data)),
+            ("Architecture and System Context",      self._prompt_architecture(data)),
+            ("Interfaces — Input Signals (PORT)",    self._prompt_input_interfaces(data)),
+            ("Interfaces — Output Signals (CONNECT)", self._prompt_output_interfaces(data)),
+            ("Register Description",                 self._prompt_register_banks(data)),
+            ("Functional Flows and Use Cases",       self._prompt_event_handlers(data)),
+            ("Power Management",                     self._prompt_power_management(data)),
+            ("Error Handling",                       self._prompt_error_handling(data)),
         ]
 
         # One page per identified hardware feature
@@ -1664,10 +2191,9 @@ IMPORTANT: raw Markdown, no ```markdown fences, cite sources.
             pages.append((title, prompt))
 
         pages += [
-            ("Sideband Bus Implementation",        self._prompt_sideband(data)),
-            ("Active Registers and Side-Effects",  self._prompt_active_registers(data)),
-            ("Hardware-Software Interaction",       self._prompt_hw_sw_interaction(data)),
-            ("Method Call Graphs",                  self._prompt_method_details(data, project_id)),
+            ("Sideband Bus Implementation",          self._prompt_sideband(data)),
+            ("Active Registers and Side-Effects",    self._prompt_active_registers(data)),
+            ("Hardware-Software Programming Guide",  self._prompt_hw_sw_interaction(data)),
         ]
 
         # Filter out pages with empty prompts (e.g., no ports / connects / events)

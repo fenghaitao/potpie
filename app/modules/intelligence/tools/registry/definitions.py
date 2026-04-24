@@ -156,6 +156,42 @@ TOOL_DEFINITIONS: Dict[str, dict] = {
         "read_only": True,
         "idempotent": True,
     },
+    # Simics DML device tools
+    "simics_device_list_banks": {
+        "tier": "high",
+        "category": "knowledge_graph",
+        "short_description": "List all banks, registers, and fields of a Simics DML device (with node IDs).",
+        "read_only": True,
+        "idempotent": True,
+    },
+    "analyze_register_side_effect": {
+        "tier": "high",
+        "category": "knowledge_graph",
+        "short_description": "Analyse every register's simulated read/write side-effects for a Simics DML device and save capability_keywords to storage.",
+        "read_only": False,
+        "idempotent": True,
+    },
+    "get_register_side_effect": {
+        "tier": "high",
+        "category": "knowledge_graph",
+        "short_description": "Return the simulated read/write side effects for a single DML register (analyses on-demand if not yet done).",
+        "read_only": False,
+        "idempotent": True,
+    },
+    "get_capability_keywords": {
+        "tier": "high",
+        "category": "knowledge_graph",
+        "short_description": "Return the device-level capability keyword set derived from all register side-effect analyses (runs analysis on-demand if needed).",
+        "read_only": False,
+        "idempotent": True,
+    },
+    "list_register_side_effect": {
+        "tier": "high",
+        "category": "knowledge_graph",
+        "short_description": "List all analysed register side-effects for a Simics DML device, running analysis first if needed.",
+        "read_only": False,
+        "idempotent": True,
+    },
     # File fetch / analysis
     "fetch_file": {"tier": "medium", "category": "file_fetch"},
     "fetch_files_batch": {"tier": "medium", "category": "file_fetch"},
@@ -311,6 +347,11 @@ CODE_GEN_EXCLUDE_IN_LOCAL: List[str] = ["show_diff"]
 GENERAL_PURPOSE_TOOLS: List[str] = [
     "webpage_extractor",
     "web_search_tool",
+    "simics_device_list_banks",
+    "analyze_register_side_effect",
+    "get_register_side_effect",
+    "list_register_side_effect",
+    "get_capability_keywords",
 ]
 
 # --- Phase 2: Scoped tool sets for supervisor and subagents ---
