@@ -1,185 +1,124 @@
 """
-Lightweight synchronous client for the Potpie Discovery Server.
+Discovery client backed by ports_allocator (no HTTP server required).
 
-No third-party dependencies — uses only stdlib urllib so it can be imported
-before any virtualenv is activated (e.g. from potpie_cli.py's bootstrap code).
+The old DiscoveryClient communicated with a FastAPI daemon over HTTP.
+This replacement queries the local ports_allocator session store directly,
+eliminating the need for a running server process.
 
-Typical usage
--------------
-from potpie.discovery.client import DiscoveryClient
+Typical usage::
 
-client = DiscoveryClient.find(repo_root=Path("/path/to/repo"))
-if client:
+    from potpie.discovery.client import DiscoveryClient
+
+    client = DiscoveryClient(workspace="/path/to/repo")
     info = client.get_session("user@host")
     if info:
         os.environ["POSTGRES_SERVER"] = info["postgres_server"]
-        ...
 """
 
 from __future__ import annotations
 
-import json
 import os
-import socket
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Optional
 
-
-# ── Discovery-server locator ──────────────────────────────────────────────────
-
-def _read_discovery_file(repo_root: Path, session_key: str) -> Optional[dict]:
-    """
-    Read the per-user-per-machine discovery metadata file.
-
-    File path: <repo>/.potpie-sessions/<user>@<host>.discovery
-    Content:   {"port": <int>, "pid": <int>}
-    """
-    disco_file = repo_root / ".potpie-sessions" / f"{session_key}.discovery"
-    if not disco_file.exists():
-        return None
-    try:
-        return json.loads(disco_file.read_text())
-    except Exception:
-        return None
+from ports_allocator import PortManager
 
 
-def _discovery_alive(port: int, pid: int) -> bool:
-    """Return True if the Discovery Server process is running and healthy."""
-    # Check PID first (fast path)
-    try:
-        os.kill(pid, 0)  # signal 0 = existence check
-    except (ProcessLookupError, PermissionError):
-        return False  # PID gone
-
-    # Then check HTTP health
-    try:
-        with urllib.request.urlopen(
-            f"http://127.0.0.1:{port}/health", timeout=3
-        ) as resp:
-            return resp.status == 200
-    except Exception:
-        return False
-
-
-# ── Client ────────────────────────────────────────────────────────────────────
+_SERVICES = (
+    "postgres",
+    "redis",
+    "neo4j_bolt",
+    "neo4j_http",
+    "api",
+    "phoenix",
+    "phoenix_grpc",
+)
 
 
 class DiscoveryClient:
-    """
-    Thin HTTP wrapper around the Discovery Server REST API.
+    """Thin wrapper around PortManager for session discovery (no HTTP required)."""
 
-    All methods return plain dicts (parsed JSON) or None on errors so that
-    callers can be written without exception handling.
-    """
-
-    def __init__(self, base_url: str) -> None:
-        self._base = base_url.rstrip("/")
-
-    # ── Factory ───────────────────────────────────────────────────────────────
+    def __init__(self, workspace: Optional[str] = None) -> None:
+        self._pm = PortManager()
+        self._workspace = workspace or os.getcwd()
 
     @classmethod
-    def find(cls, repo_root: Path, session_key: Optional[str] = None) -> Optional["DiscoveryClient"]:
-        """
-        Locate the Discovery Server for the current user@host and return a
-        client pointed at it.  Returns None if not running.
-        """
-        if session_key is None:
-            user = os.environ.get("USER") or os.environ.get("LOGNAME", "")
-            try:
-                host = socket.gethostname().split(".")[0]
-            except Exception:
-                host = "localhost"
-            session_key = f"{user}@{host}"
-
-        meta = _read_discovery_file(repo_root, session_key)
-        if meta is None:
+    def find(
+        cls,
+        repo_root: Path,
+        session_key: Optional[str] = None,  # kept for API compatibility; unused
+    ) -> Optional["DiscoveryClient"]:
+        """Return a DiscoveryClient for *repo_root*, or ``None`` if no ports are allocated."""
+        client = cls(workspace=str(repo_root))
+        ports = {svc: client._pm.get(svc, workspace=client._workspace) for svc in _SERVICES}
+        if not any(ports.values()):
             return None
-
-        port = meta.get("port")
-        pid = meta.get("pid")
-        if not port or not pid:
-            return None
-
-        if not _discovery_alive(port, pid):
-            return None
-
-        return cls(f"http://127.0.0.1:{port}")
-
-    # ── API methods ───────────────────────────────────────────────────────────
-
-    def health(self) -> Optional[dict]:
-        return self._get("/health")
-
-    def list_sessions(self) -> Optional[list]:
-        return self._get("/sessions")  # type: ignore[return-value]
+        return client
 
     def get_session(self, session_id: str) -> Optional[dict]:
-        return self._get(f"/session/{session_id}")
+        """Return a session dict compatible with the old HTTP API, or ``None``."""
+        ports = {svc: self._pm.get(svc, workspace=self._workspace) for svc in _SERVICES}
+        if not any(ports.values()):
+            return None
 
-    def create_session(self, session_id: str, user: str, host: str) -> Optional[dict]:
-        body = json.dumps(
-            {"session_id": session_id, "user": user, "host": host}
-        ).encode()
-        return self._post("/session", body)
+        pg_port = ports.get("postgres") or 0
+        redis_port = ports.get("redis") or 0
+        bolt_port = ports.get("neo4j_bolt") or 0
+        http_port = ports.get("neo4j_http") or 0
+        api_port = ports.get("api") or 0
+        phoenix_port = ports.get("phoenix") or 0
+        phoenix_grpc_port = ports.get("phoenix_grpc") or 0
 
-    def register_pids(self, session_id: str, pids: dict) -> Optional[dict]:
-        body = json.dumps({"pids": pids}).encode()
-        return self._post(f"/session/{session_id}/register", body)
+        pg_password = os.environ.get("POSTGRES_PASSWORD", "mysecretpassword")
+        redis_host = os.environ.get("REDISHOST", "127.0.0.1")
+
+        return {
+            "session_id": session_id,
+            "ports": {
+                "postgres": pg_port,
+                "redis": redis_port,
+                "neo4j_bolt": bolt_port,
+                "neo4j_http": http_port,
+                "api": api_port,
+                "phoenix": phoenix_port,
+                "phoenix_grpc": phoenix_grpc_port,
+            },
+            "postgres_server": (
+                f"postgresql://postgres:{pg_password}@localhost:{pg_port}"
+                f"/momentum?gssencmode=disable"
+            ) if pg_port else "",
+            "neo4j_uri": f"bolt://127.0.0.1:{bolt_port}" if bolt_port else "",
+            "redis_url": f"redis://{redis_host}:{redis_port}/0" if redis_port else "",
+        }
+
+    def list_sessions(self) -> list:
+        """Return a list containing the current session, or an empty list."""
+        session = self.get_session("")
+        return [session] if session else []
+
+    # ------------------------------------------------------------------
+    # Legacy HTTP-style stubs (kept for call-site compatibility)
+    # ------------------------------------------------------------------
+
+    def health(self) -> Optional[dict]:
+        """Return a health-like dict (no HTTP involved)."""
+        sessions = self._pm.list_sessions()
+        return {"status": "ok", "active_sessions": len(sessions)}
 
     def heartbeat(self, session_id: str) -> Optional[dict]:
-        return self._post(f"/session/{session_id}/heartbeat", b"")
+        """No-op: ports-allocator uses PID-based staleness detection, not heartbeats."""
+        return {"ok": True}
+
+    def register_pids(self, session_id: str, pids: dict) -> Optional[dict]:
+        """No-op: PID registration is optional in ports-allocator."""
+        return {"ok": True}
 
     def delete_session(self, session_id: str) -> Optional[dict]:
-        return self._delete(f"/session/{session_id}")
+        """Release all service sessions for this workspace."""
+        count = self._pm.stop(workspace=self._workspace)
+        return {"released": count}
 
-    # ── HTTP helpers (no third-party dependencies) ────────────────────────────
 
-    def _get(self, path: str) -> Optional[dict]:
-        try:
-            with urllib.request.urlopen(
-                urllib.request.Request(
-                    f"{self._base}{path}",
-                    headers={"Accept": "application/json"},
-                ),
-                timeout=5,
-            ) as resp:
-                return json.loads(resp.read())
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                return None
-            raise
-        except Exception:
-            return None
+from __future__ import annotations
 
-    def _post(self, path: str, body: bytes) -> Optional[dict]:
-        try:
-            req = urllib.request.Request(
-                f"{self._base}{path}",
-                data=body or b"{}",
-                method="POST",
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                return json.loads(resp.read())
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                return None
-            raise
-        except Exception:
-            return None
 
-    def _delete(self, path: str) -> Optional[dict]:
-        try:
-            req = urllib.request.Request(
-                f"{self._base}{path}", method="DELETE"
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                return json.loads(resp.read())
-        except urllib.error.HTTPError as exc:
-            if exc.code == 404:
-                return None
-            raise
-        except Exception:
-            return None

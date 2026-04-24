@@ -22,59 +22,19 @@ load_dotenv(override=False)
 def _apply_session_ports() -> None:
     """Verify backend services are healthy and sync their ports into os.environ + .env.
 
-    Discovery Server available, all services healthy:
+    ports-allocator available, all services healthy:
         → update .env if any port differs, apply to os.environ, continue.
-    Discovery Server unavailable:
+    No ports allocated:
         → print instructions to run start.sh and exit.
-    Discovery Server available but a service is unhealthy:
+    A service is unhealthy:
         → print instructions to run stop.sh --force && start.sh and exit.
     """
-    import json as _json
-    import socket as _socket
-    import urllib.request as _ur
     import re as _re
 
     _repo_root = Path(__file__).parent
-    _user = os.environ.get("USER") or os.environ.get("LOGNAME", "")
-    if not _user:
-        return
-    try:
-        _host = _socket.gethostname().split(".")[0]
-    except Exception:
-        _host = "localhost"
-    _session_key = f"{_user}@{_host}"
-    _disco_file = _repo_root / ".potpie-sessions" / f"{_session_key}.discovery"
     _env_file = _repo_root / ".env"
 
     # ── helpers ───────────────────────────────────────────────────────────────
-
-    def _http_get(url: str, timeout: int = 5) -> dict | None:
-        try:
-            with _ur.urlopen(url, timeout=timeout) as resp:
-                return _json.loads(resp.read())
-        except Exception:
-            return None
-
-    def _port_open(port: int) -> bool:
-        try:
-            with _socket.create_connection(("127.0.0.1", port), timeout=2):
-                return True
-        except OSError:
-            return False
-
-    def _get_discovery_port() -> int | None:
-        if not _disco_file.exists():
-            return None
-        try:
-            meta = _json.loads(_disco_file.read_text())
-            port = meta.get("port")
-            pid  = meta.get("pid")
-            if not port or not pid:
-                return None
-            os.kill(pid, 0)   # raises if PID gone
-            return port
-        except Exception:
-            return None
 
     def _dotenv_set(key: str, value: str) -> None:
         """Update or append a key=value line in .env."""
@@ -89,33 +49,29 @@ def _apply_session_ports() -> None:
             text = text.rstrip("\n") + f"\n{replacement}\n"
         _env_file.write_text(text)
 
-    def _apply_from_session(s: dict) -> None:
-        """Push session values into os.environ and keep .env in sync."""
-        updates: dict[str, str] = {}
-        if s.get("postgres_server"):
-            updates["POSTGRES_SERVER"] = s["postgres_server"]
-        if s.get("neo4j_uri"):
-            updates["NEO4J_URI"] = s["neo4j_uri"]
-        if s.get("redis_url"):
-            updates["BROKER_URL"] = s["redis_url"]
-        ports = s.get("ports") or {}
-        if ports.get("redis"):
-            updates["REDISPORT"] = str(ports["redis"])
-            updates["REDISHOST"] = "127.0.0.1"
-        if ports.get("neo4j_http"):
-            updates["NEO4J_HTTP_PORT"] = str(ports["neo4j_http"])
-        if ports.get("api"):
-            updates["API_PORT"] = str(ports["api"])
-            updates["API_URL"] = f"http://localhost:{ports['api']}"
-        for key, val in updates.items():
-            if os.environ.get(key) != val:
-                os.environ[key] = val
-                _dotenv_set(key, val)
+    # ── read allocated ports from ports-allocator ───────────────────────────────
 
-    # ── check Discovery Server ────────────────────────────────────────────────
+    try:
+        from ports_allocator import PortManager
+    except ImportError:
+        print(
+            "ERROR: ports-allocator is not installed.\n"
+            "  Run:  uv sync\n"
+            "  Then: bash singularity/start.sh",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
-    disco_port = _get_discovery_port()
-    if disco_port is None:
+    pm = PortManager()
+    workspace = str(_repo_root)
+
+    pg_port    = pm.get("postgres",    workspace=workspace)
+    redis_port = pm.get("redis",       workspace=workspace)
+    bolt_port  = pm.get("neo4j_bolt",  workspace=workspace)
+    http_port  = pm.get("neo4j_http",  workspace=workspace)
+    api_port   = pm.get("api",         workspace=workspace)
+
+    if not all([pg_port, redis_port, bolt_port, api_port]):
         print(
             "ERROR: Potpie backend is not running.\n"
             "  Start it with:  bash singularity/start.sh\n"
@@ -124,57 +80,47 @@ def _apply_session_ports() -> None:
         )
         sys.exit(1)
 
-    session = _http_get(f"http://127.0.0.1:{disco_port}/session/{_session_key}")
-    if session is None:
+    # ── health-check each allocated service via make check-health ────────────
+    # stdout is redirected to stderr so health-check messages never pollute the
+    # JSON output that callers (e.g. integration tests) read from stdout.
+
+    _health = subprocess.run(
+        ["make", "--no-print-directory", "check-health", "HEALTH_FLAGS=--api-retries 5"],
+        cwd=str(_repo_root),
+        stdout=sys.stderr,
+    )
+    if _health.returncode != 0:
         print(
-            "ERROR: Discovery Server is running but has no session for this user.\n"
-            "  Start the backend with:  bash singularity/start.sh\n"
+            "ERROR: One or more backend services are not healthy.\n"
+            "  Clean up and restart with:\n"
+            "    make stop-force && make start\n"
             "  Then re-run this command.",
             file=sys.stderr,
         )
         sys.exit(1)
 
-    # ── health-check each allocated service ───────────────────────────────────
+    # ── all healthy → apply ports to os.environ and .env ─────────────────────
 
-    ports = session.get("ports") or {}
-    api_port = ports.get("api")
-    unhealthy: list[str] = []
+    pg_password = os.environ.get("POSTGRES_PASSWORD", "mysecretpassword")
+    redis_host = os.environ.get("REDISHOST", "127.0.0.1")
 
-    if not _port_open(ports.get("postgres", 0)):
-        unhealthy.append("postgres")
-    if not _port_open(ports.get("redis", 0)):
-        unhealthy.append("redis")
-    if not _port_open(ports.get("neo4j_bolt", 0)):
-        unhealthy.append("neo4j")
-    if api_port:
-        # Retry the API health check to tolerate transient slowness (e.g.
-        # gunicorn worker restart, slow lifespan startup, or a git subprocess
-        # still running in the /health handler on the first request).
-        # 5 attempts × (10 s timeout + 3 s sleep) = up to ~65 s total budget.
-        import time as _time
-        _api_ok = False
-        for _attempt in range(5):
-            if _http_get(f"http://127.0.0.1:{api_port}/health", timeout=10):
-                _api_ok = True
-                break
-            if _attempt < 4:
-                _time.sleep(3)
-        if not _api_ok:
-            unhealthy.append("api")
-
-    if unhealthy:
-        print(
-            f"ERROR: The following backend services are not healthy: {', '.join(unhealthy)}\n"
-            "  Clean up and restart:\n"
-            "    bash singularity/stop.sh --force\n"
-            "    bash singularity/start.sh\n"
-            "  Then re-run this command.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
-    # ── all healthy → apply ports ─────────────────────────────────────────────
-    _apply_from_session(session)
+    updates: dict[str, str] = {
+        "POSTGRES_SERVER": (
+            f"postgresql://postgres:{pg_password}@localhost:{pg_port}"
+            f"/momentum?gssencmode=disable"
+        ),
+        "NEO4J_URI":      f"bolt://127.0.0.1:{bolt_port}",
+        "BROKER_URL":     f"redis://{redis_host}:{redis_port}/0",
+        "REDISPORT":      str(redis_port),
+        "REDISHOST":      "127.0.0.1",
+        "NEO4J_HTTP_PORT": str(http_port) if http_port else "",
+        "API_PORT":       str(api_port),
+        "API_URL":        f"http://localhost:{api_port}",
+    }
+    for key, val in updates.items():
+        if val and os.environ.get(key) != val:
+            os.environ[key] = val
+            _dotenv_set(key, val)
 
 import click
 from rich.console import Console

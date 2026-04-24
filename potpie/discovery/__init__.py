@@ -1,26 +1,27 @@
 """
-Potpie Discovery Server — central session and port management.
+Potpie discovery — port allocation and session tracking via ports-allocator.
 
-The Discovery Server is a lightweight FastAPI process (one per user per machine)
-that owns the port registry for all backend services (Postgres, Redis, Neo4j, API)
-and tracks session lifecycle with heartbeat-based TTL cleanup.
+This module is backed by the standalone ports-allocator library:
+    https://github.com/intel-sandbox/ports-allocator
 
-Usage (from singularity/start.sh):
-    python -m potpie.discovery --port-file /tmp/discovery.port &
+Python API::
 
-Usage (from client code):
-    from potpie.discovery.client import DiscoveryClient
-    client = DiscoveryClient.from_session_dir(repo_root)
-    info = client.get_session("user@host")
+    from potpie.discovery import PortManager
+
+    manager = PortManager()
+    port = manager.allocate("neo4j", workspace="/path/to/project")
+
+For shell scripts use the ``ports-allocator`` CLI directly::
+
+    ports-allocator allocate neo4j --workspace /path/to/project
+    ports-allocator stop --workspace /path/to/project
 """
 
-from .server import create_app, find_free_discovery_port
-from .session_manager import SessionManager
-from .port_allocator import PortAllocator
+from ports_allocator import PortManager, PortAllocator, PortExhaustedError, SessionData
 
 __all__ = [
-    "create_app",
-    "find_free_discovery_port",
-    "SessionManager",
+    "PortManager",
     "PortAllocator",
+    "PortExhaustedError",
+    "SessionData",
 ]

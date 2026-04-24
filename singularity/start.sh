@@ -70,290 +70,72 @@ if [ ! -f "$GOOGLE_APPLICATION_CREDENTIALS" ] && [ "${isDevelopmentMode:-disable
     echo "Please ensure the service-account.json file is in the current directory if you are working outside developmentMode"
 fi
 
-# ── Per-user-per-machine port management ─────────────────────────────────────
-# Multiple users may share the same machine, and the same user may VNC into
-# multiple machines from a shared NFS home.  Session files are keyed by
-# "<user>@<hostname>" so each (user, machine) pair gets its own independent
-# set of ports while remaining isolated from other combinations.
+# ── Per-workspace port allocation via ports-allocator ───────────────────────
+# ports-allocator allocates ports keyed by (service, workspace, machine-id).
+# Session files live in ~/.ports-allocator/ — NFS-safe because the machine-id is
+# encoded in the filename, so each (user, machine) pair has its own file even
+# on a shared home directory.
 #
-# Behaviour on start:
-#   - Same user, same machine, services already healthy → reuse, skip startup.
-#   - Same user, same machine, services dead            → clean up, start fresh.
-#   - Same user, different machine                      → independent session.
-#
-# Session state is managed exclusively by the Discovery Server.
-# Its location is recorded in .potpie-sessions/<user>@<host>.discovery.
+# Allocation is idempotent: calling allocate() for a service already assigned a
+# live port returns the same port without touching anything else.
+# Stale sessions (dead PIDs / closed ports) are cleaned up automatically.
 
+WORKSPACE="${PWD}"
+SESSION_DIR="${PWD}/.potpie-sessions"   # kept for UI PID files (stop.sh uses this)
 POTPIE_USER="${USER:-$(id -un)}"
-POTPIE_HOST="$(hostname -s 2>/dev/null || hostname)"
-SESSION_KEY="${POTPIE_USER}@${POTPIE_HOST}"
-SESSION_DIR="${PWD}/.potpie-sessions"
-DISCOVERY_FILE="${SESSION_DIR}/${SESSION_KEY}.discovery"
 mkdir -p "$SESSION_DIR"
 
-# Parse flags.  --force bypasses the cross-machine conflict guard.
+# Parse flags.
 POTPIE_FORCE=0
 for _arg in "$@"; do [ "$_arg" = "--force" ] && POTPIE_FORCE=1; done
-
-# ── Cross-machine conflict detection ─────────────────────────────────────────
-# .potpie-sessions/ lives inside the repo on shared NFS.  If another
-# <user>@<otherhost>.discovery file exists it means this user started the
-# backend from this same repo path on a DIFFERENT machine — a conflict because
-# all machines share singularity/potpie-data/ (neo4j store_lock, etc.).
-#
-# Without --force: abort with instructions.
-# With    --force: delete the stale discovery file(s) and data locks.
-CROSS_MACHINE_DISCOVERYS=()
-for _cdf in "${SESSION_DIR}/${POTPIE_USER}@"*.discovery; do
-    [ -f "$_cdf" ] || continue
-    [ "$_cdf" = "$DISCOVERY_FILE" ] && continue
-    CROSS_MACHINE_DISCOVERYS+=("$_cdf")
-done
-
-if [ "${#CROSS_MACHINE_DISCOVERYS[@]}" -gt 0 ]; then
-    _other_hosts=$(python3 -c "
-import json, sys, os
-hosts = []
-for p in sys.argv[1:]:
-    # discovery file is named <user>@<host>.discovery
-    base = os.path.basename(p)
-    hosts.append(base.split('@', 1)[-1].replace('.discovery', '') if '@' in base else p)
-print(', '.join(hosts))
-" "${CROSS_MACHINE_DISCOVERYS[@]}" 2>/dev/null || printf '%s ' "${CROSS_MACHINE_DISCOVERYS[@]}")
-
-    if [ "$POTPIE_FORCE" -eq 0 ]; then
-        echo ""
-        echo "ERROR: Backend services for '${POTPIE_USER}' appear to be"
-        echo "       running from this repo on another machine: ${_other_hosts}"
-        echo ""
-        echo "The shared data directory (singularity/potpie-data/) may be locked"
-        echo "by neo4j / postgres on that machine.  Options:"
-        echo ""
-        echo "  1. SSH to the other machine and stop services there first:"
-        echo "       bash singularity/stop.sh"
-        echo ""
-        echo "  2. Force-start on THIS machine (clears stale locks from dead processes):"
-        echo "       bash singularity/start.sh --force"
-        echo ""
-        exit 1
-    fi
-
-    echo "--force: removing stale cross-machine discovery file(s) and data locks..."
-    for _cdf in "${CROSS_MACHINE_DISCOVERYS[@]}"; do
-        # Best-effort: ask that machine's Discovery Server to clean up
-        _cdport=$(python3 -c "import json; print(json.load(open('$_cdf'))['port'])" 2>/dev/null || true)
-        [ -n "$_cdport" ] && curl -sf -X DELETE \
-            "http://127.0.0.1:${_cdport}/session/${SESSION_KEY}" >/dev/null 2>&1 || true
-        rm -f "$_cdf"
-        echo "  removed cross-machine discovery file: $_cdf"
-    done
-    find singularity/potpie-data/neo4j/data -name "store_lock" -delete 2>/dev/null || true
-    find singularity/potpie-data/neo4j/data -name "database_lock" -delete 2>/dev/null || true
-    find singularity/potpie-data/neo4j/data -name "write.lock" -delete 2>/dev/null || true
-    echo "  neo4j lock file(s) cleared."
-fi
 
 # Probe whether a TCP port is accepting connections on localhost.
 _port_open() { (echo >/dev/tcp/127.0.0.1/$1) >/dev/null 2>&1; }
 
-# ── Discovery Server bootstrap ────────────────────────────────────────────────
-# The Discovery Server is a lightweight FastAPI process that owns port
-# allocation and session lifecycle.  One instance runs per user per machine.
-#
-# It writes .potpie-sessions/<user>@<host>.discovery: {"port": N, "pid": M}
-# All other scripts find it via that file.
+# Allocate (or retrieve) a port for every service in this workspace.
+echo "Allocating ports for workspace: ${WORKSPACE} ..."
+_PORTS=$(uv run python -c "
+import json, sys
+try:
+    from ports_allocator import PortManager
+except ImportError:
+    print('ERROR: ports-allocator not installed. Run: uv sync', file=sys.stderr)
+    sys.exit(1)
+pm = PortManager()
+w = '${WORKSPACE}'
+services = ['postgres', 'redis', 'neo4j_bolt', 'neo4j_http', 'api', 'phoenix', 'phoenix_grpc']
+ports = {svc: pm.allocate(svc, workspace=w) for svc in services}
+print(json.dumps(ports))
+") || { echo "ERROR: port allocation failed"; exit 1; }
 
-# Check if the Discovery Server for this user@machine is alive.
-_discovery_running() {
-    local dfile="$1"
-    [ -f "$dfile" ] || return 1
-    local port pid
-    port=$(python3 -c "import json; print(json.load(open('$dfile'))['port'])" 2>/dev/null) || return 1
-    pid=$(python3  -c "import json; print(json.load(open('$dfile'))['pid'])"  2>/dev/null) || return 1
-    kill -0 "$pid" 2>/dev/null || return 1   # PID must exist
-    curl -sf "http://127.0.0.1:${port}/health" >/dev/null 2>&1 || return 1
-    echo "$port"
-}
+POSTGRES_PORT=$(python3        -c "import json,sys; print(json.loads(sys.argv[1])['postgres'])"        "$_PORTS")
+REDIS_PORT=$(python3           -c "import json,sys; print(json.loads(sys.argv[1])['redis'])"           "$_PORTS")
+SNG_NEO4J_BOLT_PORT=$(python3  -c "import json,sys; print(json.loads(sys.argv[1])['neo4j_bolt'])"      "$_PORTS")
+SNG_NEO4J_HTTP_PORT=$(python3  -c "import json,sys; print(json.loads(sys.argv[1])['neo4j_http'])"      "$_PORTS")
+API_PORT=$(python3             -c "import json,sys; print(json.loads(sys.argv[1])['api'])"             "$_PORTS")
+PHOENIX_PORT=$(python3         -c "import json,sys; print(json.loads(sys.argv[1])['phoenix'])"         "$_PORTS")
+PHOENIX_GRPC_PORT=$(python3    -c "import json,sys; print(json.loads(sys.argv[1])['phoenix_grpc'])"    "$_PORTS")
 
-DISCOVERY_TMP="${SESSION_DIR}/${SESSION_KEY}.discovery.tmp"
-
-if DISCOVERY_PORT=$(_discovery_running "$DISCOVERY_FILE"); then
-    echo "Discovery Server already running on port ${DISCOVERY_PORT}."
-else
-    echo "Starting Discovery Server..."
-
-    # Kill any stale PID recorded in the existing discovery file.
-    # This handles the case where the Python server died but its 'uv run'
-    # wrapper process (or a direct python process) is still alive — causing the
-    # next _discovery_running() call to succeed on kill-0 but fail on curl,
-    # which would start a second orphaned discovery process.
-    #
-    # IMPORTANT: check /proc/<pid>/cmdline before killing to avoid hitting a
-    # recycled PID that now belongs to an unrelated OS process (PIDs wrap around
-    # quickly on a busy self-hosted CI runner).
-    if [ -f "$DISCOVERY_FILE" ]; then
-        _stale_pid=$(python3 -c "import json; print(json.load(open('$DISCOVERY_FILE')).get('pid',''))" 2>/dev/null || true)
-        if [ -n "$_stale_pid" ] && kill -0 "$_stale_pid" 2>/dev/null; then
-            _cmdline=$(tr '\0' ' ' < "/proc/${_stale_pid}/cmdline" 2>/dev/null || true)
-            if echo "$_cmdline" | grep -q "potpie.discovery"; then
-                kill "$_stale_pid" 2>/dev/null || true
-                echo "Killed stale discovery process PID ${_stale_pid}."
-            else
-                echo "PID ${_stale_pid} is alive but is not a potpie.discovery process (cmdline: ${_cmdline:0:80}) — skipping kill."
-            fi
-        fi
-    fi
-
-    rm -f "$DISCOVERY_TMP"
-    NEO4J_DATA_PATH="${PWD}/singularity/potpie-data/neo4j/data"
-    DISCOVERY_LOG="${SESSION_DIR}/${SESSION_KEY}.discovery.log"
-    # Log stdout/stderr: on failure this explains crashes (imports, uv lock, ports 8765–8775 in use).
-    : >"$DISCOVERY_LOG"
-    PYTHONPATH="${PWD}" uv run python -m potpie.discovery \
-        --port-file "$DISCOVERY_TMP" \
-        --neo4j-data "$NEO4J_DATA_PATH" >>"$DISCOVERY_LOG" 2>&1 &
-    DISCO_PID=$!
-
-    # Wait for the port file (written before uvicorn binds). Allow extra time for cold
-    # `uv run` / heavy imports on NFS or first sync.  Default raised to 300s because
-    # on an NFS-backed runner the Python import chain (FastAPI, uvicorn, etc.) can
-    # easily exceed the old 60s default.
-    DISCOVERY_STARTUP_WAIT_SEC="${DISCOVERY_STARTUP_WAIT_SEC:-300}"
-    _disco_deadline=$((DISCOVERY_STARTUP_WAIT_SEC * 2))
-    for _i in $(seq 1 "$_disco_deadline"); do
-        [ -f "$DISCOVERY_TMP" ] && break
-        sleep 0.5
-    done
-    if [ ! -f "$DISCOVERY_TMP" ]; then
-        echo "ERROR: Discovery Server did not write its port file within ${DISCOVERY_STARTUP_WAIT_SEC}s."
-        if kill -0 "$DISCO_PID" 2>/dev/null; then
-            echo "Process ${DISCO_PID} is still running but never wrote ${DISCOVERY_TMP} (stuck during import or uv?)."
-        else
-            echo "Discovery process exited before writing the port file (see log below)."
-        fi
-        echo "Log: ${DISCOVERY_LOG}"
-        tail -n 80 "$DISCOVERY_LOG" 2>/dev/null || true
-        echo "Tip: run manually from repo root: PYTHONPATH=\"\${PWD}\" uv run python -m potpie.discovery --port-file /tmp/potpie-disco.port"
-        kill "$DISCO_PID" 2>/dev/null || true
-        exit 1
-    fi
-    DISCOVERY_PORT=$(cat "$DISCOVERY_TMP")
-    rm -f "$DISCOVERY_TMP"
-
-    # Persist discovery metadata so other scripts and CLI can find the server.
-    python3 -c "
-import json
-json.dump({'port': ${DISCOVERY_PORT}, 'pid': ${DISCO_PID}}, open('${DISCOVERY_FILE}', 'w'))
-"
-    # Wait for the HTTP server to accept connections (max 10 s).
-    for _i in $(seq 1 20); do
-        curl -sf "http://127.0.0.1:${DISCOVERY_PORT}/health" >/dev/null 2>&1 && break
-        sleep 0.5
-    done
-    echo "Discovery Server started on port ${DISCOVERY_PORT}."
-fi
-
-# ── Session creation via Discovery API ───────────────────────────────────────
-# POST /session returns a new session (or reuses an existing healthy one) with
-# dynamically allocated ports for all backend services.
-
-echo "Requesting session from Discovery Server..."
-SESSION_RESPONSE=$(curl -sf -X POST "http://127.0.0.1:${DISCOVERY_PORT}/session" \
-    -H "Content-Type: application/json" \
-    -d "{\"session_id\": \"${SESSION_KEY}\", \"user\": \"${POTPIE_USER}\", \"host\": \"${POTPIE_HOST}\"}" \
-    2>/dev/null) || {
-    echo "ERROR: Failed to create session via Discovery Server."
-    exit 1
-}
-
-# Extract allocated ports from the JSON response.
-POSTGRES_PORT=$(python3   -c "import json,sys; d=json.loads(sys.argv[1]); print(d['ports']['postgres'])"   "$SESSION_RESPONSE")
-REDIS_PORT=$(python3      -c "import json,sys; d=json.loads(sys.argv[1]); print(d['ports']['redis'])"      "$SESSION_RESPONSE")
-SNG_NEO4J_BOLT_PORT=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(d['ports']['neo4j_bolt'])" "$SESSION_RESPONSE")
-SNG_NEO4J_HTTP_PORT=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(d['ports']['neo4j_http'])" "$SESSION_RESPONSE")
-API_PORT=$(python3        -c "import json,sys; d=json.loads(sys.argv[1]); print(d['ports']['api'])"        "$SESSION_RESPONSE")
-# Phoenix ports use .get() for backward-compatibility: an older Discovery Server
-# that pre-dates Phoenix support will not include these keys.  If they are absent
-# we restart the Discovery Server so the new code is picked up.
-PHOENIX_PORT=$(python3    -c "import json,sys; d=json.loads(sys.argv[1]); print(d['ports'].get('phoenix', ''))"      "$SESSION_RESPONSE")
-PHOENIX_GRPC_PORT=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(d['ports'].get('phoenix_grpc', ''))" "$SESSION_RESPONSE")
-
-if [ -z "$PHOENIX_PORT" ] || [ -z "$PHOENIX_GRPC_PORT" ]; then
-    echo "WARNING: Discovery Server does not expose Phoenix ports (older version detected). Restarting..."
-    _old_disco_pid=$(python3 -c "import json; print(json.load(open('${DISCOVERY_FILE}')).get('pid',''))" 2>/dev/null || true)
-    if [ -n "$_old_disco_pid" ] && kill -0 "$_old_disco_pid" 2>/dev/null; then
-        _cmdline=$(tr '\0' ' ' < "/proc/${_old_disco_pid}/cmdline" 2>/dev/null || true)
-        if echo "$_cmdline" | grep -q "potpie.discovery"; then
-            kill "$_old_disco_pid" 2>/dev/null || true
-            echo "Killed old Discovery Server PID ${_old_disco_pid}."
-        fi
-    fi
-    rm -f "${DISCOVERY_FILE}"
-
-    # Start a fresh Discovery Server with updated code.
-    rm -f "$DISCOVERY_TMP"
-    NEO4J_DATA_PATH="${PWD}/singularity/potpie-data/neo4j/data"
-    DISCOVERY_LOG="${SESSION_DIR}/${SESSION_KEY}.discovery.log"
-    : >>"$DISCOVERY_LOG"
-    PYTHONPATH="${PWD}" uv run python -m potpie.discovery \
-        --port-file "$DISCOVERY_TMP" \
-        --neo4j-data "$NEO4J_DATA_PATH" >>"$DISCOVERY_LOG" 2>&1 &
-    DISCO_PID=$!
-
-    DISCOVERY_STARTUP_WAIT_SEC="${DISCOVERY_STARTUP_WAIT_SEC:-300}"
-    _disco_deadline=$((DISCOVERY_STARTUP_WAIT_SEC * 2))
-    for _i in $(seq 1 "$_disco_deadline"); do
-        [ -f "$DISCOVERY_TMP" ] && break
-        sleep 0.5
-    done
-    if [ ! -f "$DISCOVERY_TMP" ]; then
-        echo "ERROR: Restarted Discovery Server did not write its port file within ${DISCOVERY_STARTUP_WAIT_SEC}s."
-        kill "$DISCO_PID" 2>/dev/null || true
-        exit 1
-    fi
-    DISCOVERY_PORT=$(cat "$DISCOVERY_TMP")
-    rm -f "$DISCOVERY_TMP"
-    python3 -c "
-import json
-json.dump({'port': ${DISCOVERY_PORT}, 'pid': ${DISCO_PID}}, open('${DISCOVERY_FILE}', 'w'))
-"
-    for _i in $(seq 1 20); do
-        curl -sf "http://127.0.0.1:${DISCOVERY_PORT}/health" >/dev/null 2>&1 && break
-        sleep 0.5
-    done
-    echo "Restarted Discovery Server on port ${DISCOVERY_PORT}."
-
-    # Re-request the session from the refreshed server.
-    SESSION_RESPONSE=$(curl -sf -X POST "http://127.0.0.1:${DISCOVERY_PORT}/session" \
-        -H "Content-Type: application/json" \
-        -d "{\"session_id\": \"${SESSION_KEY}\", \"user\": \"${POTPIE_USER}\", \"host\": \"${POTPIE_HOST}\"}" \
-        2>/dev/null) || {
-        echo "ERROR: Failed to create session via refreshed Discovery Server."
-        exit 1
-    }
-    PHOENIX_PORT=$(python3    -c "import json,sys; d=json.loads(sys.argv[1]); print(d['ports']['phoenix'])"      "$SESSION_RESPONSE")
-    PHOENIX_GRPC_PORT=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(d['ports']['phoenix_grpc'])" "$SESSION_RESPONSE")
-fi
-
-POSTGRES_SERVER=$(python3 -c "import json,sys; d=json.loads(sys.argv[1]); print(d['postgres_server'])"    "$SESSION_RESPONSE")
-NEO4J_URI=$(python3       -c "import json,sys; d=json.loads(sys.argv[1]); print(d['neo4j_uri'])"          "$SESSION_RESPONSE")
-REDIS_URL=$(python3       -c "import json,sys; d=json.loads(sys.argv[1]); print(d['redis_url'])"          "$SESSION_RESPONSE")
+# Build connection-string URLs from the allocated port numbers.
+POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-mysecretpassword}"
+POSTGRES_SERVER="postgresql://postgres:${POSTGRES_PASSWORD}@localhost:${POSTGRES_PORT}/momentum?gssencmode=disable"
+NEO4J_URI="bolt://127.0.0.1:${SNG_NEO4J_BOLT_PORT}"
+REDIS_URL="redis://127.0.0.1:${REDIS_PORT}/0"
 REDISPORT="${REDIS_PORT}"
 
-echo "Allocated ports for ${SESSION_KEY}:"
-echo "  postgres:    ${POSTGRES_PORT}"
-echo "  redis:       ${REDIS_PORT}"
-echo "  neo4j bolt:  ${SNG_NEO4J_BOLT_PORT}"
-echo "  neo4j http:  ${SNG_NEO4J_HTTP_PORT}"
-echo "  api:         ${API_PORT}"
-echo "  phoenix:     ${PHOENIX_PORT}"
-echo "  phoenix grpc:${PHOENIX_GRPC_PORT}"
+echo "Allocated ports for ${WORKSPACE}:"
+echo "  postgres:     ${POSTGRES_PORT}"
+echo "  redis:        ${REDIS_PORT}"
+echo "  neo4j bolt:   ${SNG_NEO4J_BOLT_PORT}"
+echo "  neo4j http:   ${SNG_NEO4J_HTTP_PORT}"
+echo "  api:          ${API_PORT}"
+echo "  phoenix:      ${PHOENIX_PORT}"
+echo "  phoenix grpc: ${PHOENIX_GRPC_PORT}"
 
 # ── Update .env with the allocated ports ─────────────────────────────────────
 # This runs for BOTH the "reuse" and "fresh start" paths so that any tool or
 # script that reads .env directly (e.g. potpie_cli.py via load_dotenv) always
-# sees the correct, current port numbers without needing to query the Discovery
-# Server itself.
+# sees the correct, current port numbers without needing to query the server.
 _dotenv_set() {
     local key="$1" value="$2" file=".env"
     if grep -q "^${key}=" "$file" 2>/dev/null; then
@@ -395,31 +177,22 @@ if [ -f "potpie-ui/.env" ]; then
     echo "[start.sh] potpie-ui/.env updated: API URLs → http://localhost:${API_PORT}"
 fi
 
-# ── Check if session is already healthy (reuse) ───────────────────────────────
-# The Discovery Server returns existing ports when the session is still alive.
-# Verify the services actually respond before skipping the full startup.
+# ── Check if all services are already healthy (reuse) ────────────────────────
+# ports-allocator allocate() is idempotent: if the same ports were already
+# allocated for this workspace they are returned unchanged.  Verify the
+# services actually respond before skipping the full startup sequence.
 if _port_open "$POSTGRES_PORT" && _port_open "$REDIS_PORT" && \
    _port_open "$SNG_NEO4J_BOLT_PORT" && \
    _port_open "$PHOENIX_PORT" && \
    curl -sf "http://localhost:${API_PORT}/health" >/dev/null 2>&1; then
-    echo "Potpie backend for ${SESSION_KEY} is already running and healthy — reusing."
+    echo "Potpie backend is already running and healthy — reusing."
     export POSTGRES_SERVER NEO4J_URI REDISPORT REDIS_URL API_PORT
     echo "Potpie is running!"
     exit 0
 fi
 
 # Services are not responding → start fresh.
-# Clean up any stale processes recorded in the Discovery Server.
-_disco_cleanup() {
-    # Fetch current PIDs from Discovery Server and kill them
-    local pids_json
-    pids_json=$(curl -sf "http://127.0.0.1:${DISCOVERY_PORT}/session/${SESSION_KEY}" \
-        2>/dev/null | python3 -c "import json,sys; d=json.load(sys.stdin); [print(p) for p in d.get('pids',{}).values()]" 2>/dev/null) || true
-    for _pid in $pids_json; do
-        kill "$_pid" 2>/dev/null || true
-    done
-}
-_disco_cleanup
+
 bash singularity/down.sh 2>/dev/null || true
 # Remove all stale neo4j lock files (store_lock, per-db database_lock, Lucene write.lock).
 # Must use separate find calls or grouped parens because -o without parens doesn't apply
@@ -581,33 +354,17 @@ echo "Neo4j is up"
 echo "Starting momentum application..."
 gunicorn --worker-class uvicorn.workers.UvicornWorker --workers 1 --timeout 1800 --bind 0.0.0.0:${API_PORT} --log-level debug app.main:app &
 GUNICORN_PID=$!
+echo "$GUNICORN_PID" > "${SESSION_DIR}/${POTPIE_USER}.gunicorn.pid"
 
 echo "Starting Celery worker..."
 celery -A app.celery.celery_app worker --loglevel=debug -Q "${CELERY_QUEUE_NAME}_process_repository,${CELERY_QUEUE_NAME}_agent_tasks" -E --concurrency=1 --pool=solo &
 CELERY_PID=$!
+echo "$CELERY_PID" > "${SESSION_DIR}/${POTPIE_USER}.celery.pid"
 
 echo "Starting Phoenix tracing server on port ${PHOENIX_PORT} (gRPC: ${PHOENIX_GRPC_PORT})..."
 PHOENIX_PORT="${PHOENIX_PORT}" PHOENIX_GRPC_PORT="${PHOENIX_GRPC_PORT}" .venv/bin/phoenix serve &
 PHOENIX_PID=$!
-
-# ── Register PIDs with Discovery Server ───────────────────────────────────────
-# Now that Gunicorn and Celery are running the Discovery Server can track them
-# for automatic cleanup on TTL expiry.
-
-# Start heartbeat loop in background (sends POST /heartbeat every 30 s).
-# The loop exits automatically when the Discovery Server stops responding.
-(while true; do
-    sleep 30
-    curl -sf -X POST \
-        "http://127.0.0.1:${DISCOVERY_PORT}/session/${SESSION_KEY}/heartbeat" \
-        >/dev/null 2>&1 || break
-done) &
-HEARTBEAT_PID=$!
-
-curl -sf -X POST "http://127.0.0.1:${DISCOVERY_PORT}/session/${SESSION_KEY}/register" \
-    -H "Content-Type: application/json" \
-    -d "{\"pids\": {\"gunicorn\": ${GUNICORN_PID}, \"celery\": ${CELERY_PID}, \"heartbeat\": ${HEARTBEAT_PID}, \"phoenix\": ${PHOENIX_PID}}}" \
-    >/dev/null 2>&1 || echo "Warning: could not register PIDs with Discovery Server (non-fatal)"
+echo "$PHOENIX_PID" > "${SESSION_DIR}/${POTPIE_USER}.phoenix.pid"
 
 # Poll the API health endpoint until the server is accepting requests.
 # Only then do we print "Potpie is running!" and exit with 0, so the VS Code
@@ -628,15 +385,13 @@ until curl -sf http://localhost:${API_PORT}/health >/dev/null 2>&1; do
   fi
 done
 
-echo "Potpie is running!"
-
 # ── (Re)start the Next.js UI dev server ────────────────────────────────────
 # NEXT_PUBLIC_* vars are baked into the client bundle at server startup time.
 # Because the API port just changed (fresh start), the running dev server (if
 # any) still has the old port in its bundle.  Kill it and start a new one so
 # the browser picks up the correct API URLs immediately.
 if [ -d "potpie-ui" ]; then
-    UI_PID_FILE="${SESSION_DIR}/${SESSION_KEY}.ui.pid"
+    UI_PID_FILE="${SESSION_DIR}/${POTPIE_USER}.ui.pid"
     UI_LOG_FILE="${SESSION_DIR}/ui-dev.log"
 
     # Kill any previously tracked UI dev server.
@@ -668,3 +423,5 @@ if [ -d "potpie-ui" ]; then
         echo "  Open    : http://localhost:3000"
     fi
 fi
+
+echo "Potpie is running!"

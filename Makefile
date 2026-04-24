@@ -12,6 +12,21 @@ stop: ## Stop the potpie backend (singularity)
 stop-force: ## Force-stop all potpie sessions and tear down services (singularity)
 	bash singularity/stop.sh --force
 
+.PHONY: check-health
+check-health: ## Check backend service health (exits 0=healthy, 1=unhealthy); set HEALTH_FLAGS for extra options (e.g. --phoenix --api-retries 5)
+	bash scripts/check-health.sh $(HEALTH_FLAGS)
+
+.PHONY: ensure-healthy
+ensure-healthy: ## Ensure backend is healthy; run make start if not (idempotent)
+	$(MAKE) --no-print-directory check-health HEALTH_FLAGS="$(HEALTH_FLAGS)" || $(MAKE) start
+
+.PHONY: export-ports
+export-ports: ## Print export statements for service ports; use: eval "$(make --no-print-directory export-ports)"
+	@bash scripts/export-ports.sh
+
+.PHONY: backup-logfire
+backup-logfire: ## Back up pydantic-deep logfire sessions to CI_LOGFIRE_BACKUP_PATH (CI use)
+	bash scripts/backup-logfire.sh
 .PHONY: test
 test: ## Run potpie unit tests
 	.venv/bin/pytest unit-tests/ -m "not integration" --durations=20

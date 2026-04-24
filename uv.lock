@@ -2949,6 +2949,14 @@ wheels = [
 ]
 
 [[package]]
+name = "ports-allocator"
+version = "0.1.0"
+source = { git = "https://github.com/intel-sandbox/ports-allocator.git#752a27becacab353e6ff1e5b02e00beb335d7336" }
+dependencies = [
+    { name = "click" },
+]
+
+[[package]]
 name = "postgres"
 version = "4.0"
 source = { registry = "https://pypi.org/simple" }
@@ -3029,6 +3037,7 @@ dependencies = [
     { name = "pathspec" },
     { name = "pillow" },
     { name = "postgres" },
+    { name = "ports-allocator" },
     { name = "posthog" },
     { name = "protobuf" },
     { name = "psycopg-binary" },

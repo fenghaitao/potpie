@@ -89,6 +89,7 @@ dependencies = [
     "uvicorn>=0.38.0",
     "greenlet>=3.3.0",
     "typer>=0.12.5",
+    "ports-allocator",
 ]
 
 [project.scripts]
@@ -96,6 +97,7 @@ potpie-cli = "potpie_cli:cli"
 
 [tool.uv.sources]
 tree-sitter-dml = { git = "https://github.com/wangli-ustc/tree-sitter-dml.git"}
+ports-allocator = { git = "https://github.com/intel-sandbox/ports-allocator.git" }
 
 [tool.uv]
 package = true
