@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# run_eval.sh – LightRAG QnA evaluation pipeline (shell entry point)
+# run_mixed_eval.sh – LightRAG QnA evaluation pipeline (shell entry point)
 #
 # Runs the complete 4-step evaluation:
 #   1. Parse the LightRAG repo into Potpie's Neo4j graph database
@@ -11,7 +11,7 @@
 # Usage:
 #   cd /path/to/potpie
 #   source .env
-#   bash evaluation/lightrag-qna-eval/run_eval.sh
+#   bash evaluation/lightrag-qna-eval/run_mixed_eval.sh
 #
 # Options (env vars or CLI flags passed through to eval_pipeline.py):
 #   LIGHTRAG_REPO_PATH    – override the default repo path (link-to-lightrag-repo)
@@ -19,19 +19,28 @@
 #   EVAL_LLM_BINDING_API_KEY or OPENAI_API_KEY – required for RAGAS scoring
 #   EVAL_LLM_MODEL        – LLM for RAGAS metrics (default: gpt-4o-mini)
 #   EVAL_EMBEDDING_MODEL  – Embedding model (default: text-embedding-3-large)
+#   TRACES_DIR            – directory with logfire JSONL trace files
+#                           (default: .traces under repo root); enables
+#                           AgentBehaviorCompliance scoring when it exists
 #
 # Common invocations:
 #   # Full pipeline (parse + ingest + query + evaluate)
-#   bash evaluation/lightrag-qna-eval/run_eval.sh
+#   bash evaluation/lightrag-qna-eval/run_mixed_eval.sh
 #
 #   # Skip parsing if project already exists in DB
-#   bash evaluation/lightrag-qna-eval/run_eval.sh --skip-parse
+#   bash evaluation/lightrag-qna-eval/run_mixed_eval.sh --skip-parse
 #
 #   # Skip parse + ingest (just re-query and re-evaluate)
-#   bash evaluation/lightrag-qna-eval/run_eval.sh --skip-parse --skip-ingest
+#   bash evaluation/lightrag-qna-eval/run_mixed_eval.sh --skip-parse --skip-ingest
 #
 #   # Re-evaluate with existing query results (skip steps 1-3, run only step 4)
-#   bash evaluation/lightrag-qna-eval/run_eval.sh --skip-parse --skip-ingest --skip-query
+#   bash evaluation/lightrag-qna-eval/run_mixed_eval.sh --skip-parse --skip-ingest --skip-query
+#
+#   # Enable AgentBehaviorCompliance scoring (requires logfire.patch + .traces/ dir)
+#   bash evaluation/lightrag-qna-eval/run_mixed_eval.sh --traces-dir .traces
+#
+#   # Enable logfire tracing (writes traces automatically; LOGFIRE_TOKEN must be unset)
+#   bash evaluation/lightrag-qna-eval/run_mixed_eval.sh --logfire
 # =============================================================================
 
 set -euo pipefail
@@ -66,12 +75,38 @@ EVAL_MODEL="${EVAL_LLM_MODEL:-${CHAT_MODEL:-${INFERENCE_MODEL:-}}}"
 
 # Detect explicit request to skip evaluation, so we can allow running without a key.
 SKIP_EVAL=false
+ENABLE_LOGFIRE=false
 for arg in "$@"; do
     if [[ "${arg}" == "--skip-eval" ]]; then
         SKIP_EVAL=true
-        break
+    fi
+    if [[ "${arg}" == "--logfire" ]]; then
+        ENABLE_LOGFIRE=true
     fi
 done
+
+# Resolve TRACES_DIR: env var or default (.traces under repo root, auto-enabled if exists)
+TRACES_DIR="${TRACES_DIR:-${REPO_ROOT}/.traces}"
+# Accept --traces-dir from CLI args (takes precedence over env var)
+_prev=""
+for _arg in "$@"; do
+    if [[ "${_prev}" == "--traces-dir" ]]; then
+        TRACES_DIR="${_arg}"
+        break
+    elif [[ "${_arg}" == --traces-dir=* ]]; then
+        TRACES_DIR="${_arg#*=}"
+        break
+    fi
+    _prev="${_arg}"
+done
+unset _prev _arg
+
+# --logfire: unset LOGFIRE_TOKEN so ConversationFileExporter writes to disk,
+# and pre-create TRACES_DIR so Step 4's auto-detection works.
+if [[ "${ENABLE_LOGFIRE}" == "true" ]]; then
+    unset LOGFIRE_TOKEN
+    mkdir -p "${TRACES_DIR}"
+fi
 
 if [[ -z "${EVAL_KEY}" && -z "${EVAL_MODEL}" && "${SKIP_EVAL}" != "true" ]]; then
     echo ""
@@ -101,6 +136,12 @@ echo "======================================================================"
 echo "  Repo root  : ${REPO_ROOT}"
 echo "  Python     : ${PYTHON}"
 echo "  Script dir : ${SCRIPT_DIR}"
+if [[ -d "${TRACES_DIR}" ]]; then
+    echo "  Traces dir : ${TRACES_DIR} (AgentBehaviorCompliance enabled)"
+else
+    echo "  Traces dir : (not found — AgentBehaviorCompliance disabled)"
+fi
+echo "  Logfire    : ${ENABLE_LOGFIRE}"
 echo "======================================================================"
 
 # ── resolve & validate repo path ──────────────────────────────────────────────
@@ -139,13 +180,13 @@ if [[ "${HAS_REPO_PATH_ARG}" == "false" && "${SKIP_PARSE}" == "false" ]]; then
         echo ""
         echo "  b) Set the LIGHTRAG_REPO_PATH env var to the actual path:"
         echo "       export LIGHTRAG_REPO_PATH=/path/to/LightRAG"
-        echo "       bash evaluation/lightrag-qna-eval/run_eval.sh"
+        echo "       bash evaluation/lightrag-qna-eval/run_mixed_eval.sh"
         echo ""
         echo "  c) Pass --repo-path explicitly:"
-        echo "       bash evaluation/lightrag-qna-eval/run_eval.sh --repo-path /path/to/LightRAG"
+        echo "       bash evaluation/lightrag-qna-eval/run_mixed_eval.sh --repo-path /path/to/LightRAG"
         echo ""
         echo "  d) Skip parsing if the project is already in the DB:"
-        echo "       bash evaluation/lightrag-qna-eval/run_eval.sh --skip-parse"
+        echo "       bash evaluation/lightrag-qna-eval/run_mixed_eval.sh --skip-parse"
         echo ""
         exit 1
     fi
@@ -153,10 +194,24 @@ if [[ "${HAS_REPO_PATH_ARG}" == "false" && "${SKIP_PARSE}" == "false" ]]; then
 fi
 
 # ── run pipeline ──────────────────────────────────────────────────────────────
-exec "${PYTHON}" "${SCRIPT_DIR}/eval_pipeline.py" \
-    --repo-path  "${LIGHTRAG_REPO_PATH}" \
-    --user-id    "defaultuser" \
-    --dataset    "${SCRIPT_DIR}/sample_dataset.json" \
-    --output-dir "${SCRIPT_DIR}/results" \
-    --mode       "hybrid" \
-    "$@"
+PIPELINE_CMD=(
+    "${PYTHON}" "${SCRIPT_DIR}/eval_pipeline.py"
+    --repo-path  "${LIGHTRAG_REPO_PATH}"
+    --user-id    "defaultuser"
+    --dataset    "${SCRIPT_DIR}/sample_dataset.json"
+    --output-dir "${SCRIPT_DIR}/results"
+    --mode       "hybrid"
+)
+# Inject --traces-dir if the directory exists and wasn't already passed in $@
+HAS_TRACES_ARG=false
+for arg in "$@"; do
+    if [[ "${arg}" == "--traces-dir" || "${arg}" == --traces-dir=* ]]; then
+        HAS_TRACES_ARG=true
+        break
+    fi
+done
+if [[ "${HAS_TRACES_ARG}" == "false" && -d "${TRACES_DIR}" ]]; then
+    PIPELINE_CMD+=(--traces-dir "${TRACES_DIR}")
+fi
+
+exec "${PIPELINE_CMD[@]}" "$@"

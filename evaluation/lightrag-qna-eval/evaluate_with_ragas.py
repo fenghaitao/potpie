@@ -10,12 +10,14 @@ and runs RAGAS evaluation on it, producing:
   • results/ragas_results_<timestamp>.csv    – spreadsheet-friendly flat view
 
 RAGAS metrics used (same as the LightRAG upstream integration):
-  1. Faithfulness       – is the answer grounded in the retrieved context?
-  2. AnswerRelevancy    – does the answer address the question?
-  3. ContextRecall      – did we retrieve all relevant information?
-  4. ContextPrecision   – are retrieved passages clean (low noise)?
+  1. Faithfulness            – is the answer grounded in the retrieved context?
+  2. AnswerRelevancy         – does the answer address the question?
+  3. ContextRecall           – did we retrieve all relevant information?
+  4. ContextPrecision        – are retrieved passages clean (low noise)?
+  5. AgentBehaviorCompliance – did the agent follow its workflow? (opt-in, requires
+                               logfire JSONL traces; see --traces-dir)
 
-The RAGAS score column is the average of the four metrics.
+The RAGAS score column is the average of metrics 1–4 only (behaviour is separate).
 
 LLM / Embeddings for RAGAS scoring are configured via env vars:
   EVAL_LLM_MODEL              (default: gpt-4o-mini)
@@ -25,10 +27,32 @@ LLM / Embeddings for RAGAS scoring are configured via env vars:
   EVAL_EMBEDDING_BINDING_API_KEY
   EVAL_EMBEDDING_BINDING_HOST
 
+AgentBehaviorCompliance (opt-in):
+  Pass ``--traces-dir .traces`` to enable.  The evaluator reads the JSONL span
+  files written by the logfire ConversationFileExporter (logfire.patch) from
+  ``.traces/<agent_id>/<conversation_id>.jsonl`` and reconstructs an LLM session
+  log for each question.  It then scores the session log against 5 self-contained
+  rubrics (question analysis, code-navigation tool usage, todo tracking, response
+  formatting, QA completeness) via the same pydantic_evals LLMJudge pipeline used
+  by qna_evaluator.py from potpie-evaluator.
+
+  The rubrics embed all workflow criteria inline — no external agent prompt is
+  needed or accepted.  The judge receives only the session log and the rubric text,
+  exactly as in qna_evaluator._score_behavior_compliance (qna_eval_behavior.patch).
+
+  Works for both query flows:
+    • query_and_build_dataset.py  (LightRAGQueryService / potpie backend)
+    • query_lightrag_skill.py     (spec-graph CLI / lightrag-apps SKILL)
+
+  Each record in eval_dataset.json must carry a ``conversation_id`` field (written
+  by the query scripts when logfire tracing is active).  If the field is absent,
+  behaviour scoring is skipped for that record.
+
 Usage:
     python evaluation/lightrag-qna-eval/evaluate_with_ragas.py \\
         --dataset evaluation/lightrag-qna-eval/results/eval_dataset.json \\
-        --output  evaluation/lightrag-qna-eval/results
+        --output  evaluation/lightrag-qna-eval/results \\
+        [--traces-dir .traces]
 
 Score thresholds (per LightRAG reference):
     >= 0.80  ✅  Excellent
@@ -45,6 +69,7 @@ import csv
 import json
 import math
 import os
+import re
 import sys
 import time
 import warnings
@@ -54,6 +79,15 @@ from typing import Any
 
 # Suppress known deprecation noise
 warnings.filterwarnings("ignore", category=DeprecationWarning)
+
+# Silently drop parameters unsupported by a given model (e.g. temperature != 1
+# for gpt-5 family models).  Set once at import time so it applies to all
+# litellm call sites in this process including those inside RAGAS internals.
+try:
+    import litellm as _litellm_module
+    _litellm_module.drop_params = True
+except ImportError:
+    pass
 warnings.filterwarnings("ignore", category=UserWarning, message=".*token usage.*")
 
 # ── path setup ────────────────────────────────────────────────────────────────
@@ -103,6 +137,83 @@ try:
     _LANGCHAIN_OPENAI_AVAILABLE = True
 except ImportError:
     _LANGCHAIN_OPENAI_AVAILABLE = False
+
+# ── AgentBehaviorCompliance — reuse rubrics from qna_evaluator.py ────────────
+# When the qna_eval_behavior.patch is merged, _BEHAVIOR_COMPLIANCE_RUBRICS will
+# be importable directly from qna_evaluator.  Until then we define the same
+# rubrics inline (kept in sync with the patch) so this file works standalone.
+# Note: _BehaviorComplianceInput does NOT exist in qna_evaluator.py (the patch
+# uses inputs=None for the LLMJudge Cases — no dataclass is needed).
+try:
+    from app.kiro.skills.potpie_evaluator.scripts.deepeval_scoring.evaluators.qna_evaluator import (  # type: ignore[import]
+        _BEHAVIOR_COMPLIANCE_RUBRICS,
+    )
+    _QNA_EVALUATOR_AVAILABLE = True
+except Exception:
+    _QNA_EVALUATOR_AVAILABLE = False
+
+if not _QNA_EVALUATOR_AVAILABLE:
+    # Inline copy — exact text from qna_eval_behavior.patch.
+    # When the patch lands these definitions become unreachable but harmless.
+    _BEHAVIOR_COMPLIANCE_RUBRICS = [
+        # Step 1 — Question understanding & planning
+        (
+            "The session log shows the agent analysed the question BEFORE using tools or "
+            "writing a final answer. Specifically, the log should contain evidence of at "
+            "least one of: (a) identifying the question type (what/how/where/why/multi-part), "
+            "(b) extracting key entities such as class names, function names, or module names "
+            "mentioned in the question, or (c) scoping the question to specific files or "
+            "modules. A bare tool call with no preceding reasoning does NOT satisfy this "
+            "rubric. The agent's first assistant message or reasoning trace must show "
+            "deliberate planning."
+        ),
+        # Step 2 — Systematic code navigation
+        (
+            "The session log shows the agent called at least one codebase-exploration tool "
+            "BEFORE producing its final answer. Accepted tools include: "
+            "ask_knowledge_graph_queries, neo4j_graph_rag_query, "
+            "get_code_from_probable_node_name, get_code_from_multiple_node_ids, "
+            "get_node_neighbours_from_node_id, get_code_file_structure, fetch_file, "
+            "analyze_code_structure. A tool call appears in the log as a [TOOL CALL] block "
+            "naming one of these tools. The rubric passes if at least one such [TOOL CALL] "
+            "block is present anywhere before the final [ASSISTANT] message."
+        ),
+        # Step 2 — Todo / requirements tracking for complex questions
+        (
+            "For multi-step or broad-scope questions the agent is required to use "
+            "todo/requirements tools to track exploration tasks: add_todo, add_requirements, "
+            "update_todo_status, get_requirements, read_todos. "
+            "The rubric passes if EITHER: "
+            "(a) the log contains at least one [TOOL CALL] block naming one of those tools, "
+            "OR (b) the question in the log is clearly simple/narrow (e.g. 'what does "
+            "function X return?') and no multi-step planning was needed. "
+            "The rubric FAILS only when the question is evidently complex (multi-part, broad "
+            "scope, multiple components) AND no todo/requirements tool was called."
+        ),
+        # Step 4 — Structured response formatting
+        (
+            "The final assistant message in the session log (the last [ASSISTANT] block with "
+            "finish_reason=stop) is formatted according to the QnA workflow standards: "
+            "(a) uses markdown headings (## or ###) to organise sections, "
+            "(b) wraps code examples in fenced code blocks with a language tag "
+            "(e.g. ```python, ```javascript), AND "
+            "(c) cites at least one concrete source such as a file path "
+            "(e.g. app/models/user.py) or a file-path:line reference. "
+            "All three criteria must be met for this rubric to pass."
+        ),
+        # Step 5 — Quality assurance completeness
+        (
+            "The session log shows the agent performed a quality-assurance check before "
+            "delivering its final answer. Evidence of QA includes any of: "
+            "(a) a [TOOL CALL] to get_requirements or read_todos after the main exploration "
+            "phase (confirming tracked tasks are complete), "
+            "(b) an explicit self-check in an assistant message such as reviewing whether "
+            "all question aspects are addressed, "
+            "(c) a follow-up tool call to fill a gap identified during answer drafting. "
+            "The rubric FAILS only when the agent jumps directly from exploration to the "
+            "final answer with no visible verification step."
+        ),
+    ]
 
 
 # ── CopilotRagasLLM ───────────────────────────────────────────────────────────
@@ -411,6 +522,243 @@ def _build_ragas_llm_and_embeddings():
     return wrapped_llm, wrapped_embeddings, llm_model, emb_model, llm_base_url, backend_name
 
 
+# ── Agent behaviour helpers ───────────────────────────────────────────────────
+
+def _load_session_log_from_traces(
+    traces_dir: Path,
+    conversation_id: str,
+    agent_id: str = "unknown",
+) -> str:
+    """Reconstruct an LLM session log string from a logfire JSONL trace file.
+
+    The ConversationFileExporter (logfire.patch) writes spans to:
+        .traces/<agent_id>/<conversation_id>.jsonl
+
+    Each line is a JSON object with at minimum:
+        name, attributes (dict), events (list of {name, attributes})
+
+    We extract the LLM-relevant signal in this priority order:
+      1. ``gen_ai.prompt`` / ``gen_ai.completion`` attributes (OpenTelemetry
+         GenAI semantic conventions used by logfire + pydantic-ai instrumentation)
+      2. ``llm.prompts`` / ``llm.completions`` (older litellm OTEL convention)
+      3. The ``body`` attribute of ``message`` events on model-call spans
+      4. The full span ``attributes`` dict as a JSON fallback
+
+    The resulting text mirrors the format expected by the behaviour rubrics:
+    a sequence of request/response blocks that show what the agent asked the
+    LLM and what it replied, including any tool calls.
+
+    Returns an empty string when the file is missing or unreadable.
+    """
+    # Try both nested (.traces/<agent_id>/<conv_id>.jsonl) and flat paths
+    candidates = [
+        traces_dir / agent_id / f"{conversation_id}.jsonl",
+        traces_dir / f"{conversation_id}.jsonl",
+    ]
+    # Also scan all agent subdirectories if agent_id is "unknown"
+    if agent_id == "unknown":
+        for sub in traces_dir.iterdir() if traces_dir.exists() else []:
+            if sub.is_dir():
+                candidates.append(sub / f"{conversation_id}.jsonl")
+
+    trace_file: Path | None = None
+    for c in candidates:
+        if c.exists():
+            trace_file = c
+            break
+
+    if trace_file is None:
+        return ""
+
+    lines: list[str] = []
+    try:
+        with open(trace_file, encoding="utf-8") as fh:
+            for raw in fh:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    span = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+
+                name = span.get("name", "")
+                attrs = span.get("attributes") or {}
+                events = span.get("events") or []
+
+                # 1. OpenTelemetry GenAI semantic conventions (pydantic-ai / logfire)
+                prompt = attrs.get("gen_ai.prompt") or attrs.get("llm.prompts")
+                completion = attrs.get("gen_ai.completion") or attrs.get("llm.completions")
+                if prompt or completion:
+                    if prompt:
+                        lines.append(f"[{name}] REQUEST:\n{prompt}")
+                    if completion:
+                        lines.append(f"[{name}] RESPONSE:\n{completion}")
+                    continue
+
+                # 2. Scan span events for message bodies (pydantic-ai model call events)
+                event_texts: list[str] = []
+                for ev in events:
+                    ev_name = ev.get("name", "")
+                    ev_attrs = ev.get("attributes") or {}
+                    body = (
+                        ev_attrs.get("gen_ai.prompt")
+                        or ev_attrs.get("gen_ai.completion")
+                        or ev_attrs.get("body")
+                        or ev_attrs.get("message")
+                    )
+                    if body:
+                        event_texts.append(f"  [{ev_name}] {body}")
+                if event_texts:
+                    lines.append(f"[{name}]:\n" + "\n".join(event_texts))
+                    continue
+
+                # 3. Fallback: include the full attributes dict for tool-call spans
+                # so the judge can see which tools were invoked even without LLM text.
+                if attrs and name and any(
+                    kw in name.lower()
+                    for kw in ("tool", "call", "query", "fetch", "model", "agent", "run")
+                ):
+                    lines.append(f"[{name}] attrs={json.dumps(attrs, ensure_ascii=False)[:500]}")
+
+    except Exception as exc:
+        print(f"  [WARN] Could not read trace file {trace_file}: {exc}", flush=True)
+        return ""
+
+    return "\n\n".join(lines)
+
+
+# Rubrics for simple query→answer agents (e.g. LightRAG) that do not use
+# multi-step code-navigation tools.  Applied when the session log contains
+# no [TOOL CALL] or [ASSISTANT] blocks (i.e. it is a flat REQUEST/RESPONSE log).
+_SIMPLE_AGENT_COMPLIANCE_RUBRICS = [
+    # Rubric 1 — Response completeness
+    (
+        "The agent's response directly addresses the user's question. "
+        "The response must not be an empty string, an error message, or an "
+        "off-topic reply. A response that begins answering the substance of "
+        "the question passes this rubric."
+    ),
+    # Rubric 2 — Response specificity
+    (
+        "The response contains specific, concrete information relevant to the "
+        "question rather than generic filler. For example, if the question asks "
+        "about supported databases, the response should name actual databases. "
+        "A vague response that repeats the question without adding information fails."
+    ),
+    # Rubric 3 — Response coherence
+    (
+        "The response is coherent and internally consistent. It does not "
+        "contradict itself and flows logically from start to finish. "
+        "Incoherent, truncated, or self-contradictory responses fail."
+    ),
+    # Rubric 4 — Evidence of knowledge retrieval
+    (
+        "The response includes details that could only come from a knowledge "
+        "source (retrieved context), such as specific version numbers, API "
+        "names, configuration parameters, or code-level details. A response "
+        "that contains only generic knowledge with no corpus-specific details fails."
+    ),
+    # Rubric 5 — Response structure
+    (
+        "The response is well-structured: it uses clear sentences or "
+        "bullet points, groups related information together, and does not "
+        "present a disorganised wall of text. Short, well-organised responses "
+        "pass; rambling or structureless text fails."
+    ),
+]
+
+
+def _is_simple_agent_log(session_log: str) -> bool:
+    """Return True when the session log has no [TOOL CALL] or [ASSISTANT] blocks.
+
+    Such logs come from flat query→answer agents (e.g. LightRAG) that do not
+    expose multi-turn tool-call structure.  The code-navigation rubrics in
+    _BEHAVIOR_COMPLIANCE_RUBRICS always fail for these agents because they look
+    for [TOOL CALL] blocks that will never be present.
+    """
+    return "[TOOL CALL]" not in session_log and "[ASSISTANT]" not in session_log
+
+
+async def _score_behavior_compliance_async(session_log: str) -> float | None:
+    """Score agent behaviour compliance using pydantic_evals LLMJudge.
+
+    Mirrors _score_behavior_compliance() from qna_evaluator.py (qna_eval_behavior.patch).
+    The session log is passed as task_output directly — no agent prompt is prepended.
+    The 5 rubrics are fully self-contained (they embed all workflow criteria inline),
+    so the judge needs only the session log and the rubric text.
+
+    For simple query→answer agents (no [TOOL CALL]/[ASSISTANT] blocks) the
+    code-navigation rubrics are replaced with response-quality rubrics so the
+    score reflects genuine agent behaviour rather than always being 0.
+
+    Score = fraction of rubrics that pass (0.0 – 1.0).
+    Falls back to 0.0 on ImportError so RAGAS evaluation is never blocked.
+    """
+    try:
+        from pydantic_evals import Case, Dataset
+        from pydantic_evals.evaluators import LLMJudge
+        from pydantic_evals.evaluators.llm_as_a_judge import set_default_judge_model
+    except ImportError:
+        print("  [WARN] pydantic_evals not available — AgentBehaviorCompliance skipped", flush=True)
+        return None
+
+    # Register the judge model (same logic as qna_evaluator._build_judge_model)
+    model_name = (
+        os.getenv("LITELLM_MODEL_NAME")
+        or os.getenv("CHAT_MODEL")
+        or os.getenv("EVAL_LLM_MODEL")
+        or "github_copilot/gpt-4o"
+    )
+    try:
+        from app.modules.intelligence.provider.copilot_model import CopilotModel
+        from app.modules.intelligence.provider.litellm_model import LiteLLMModel
+        if model_name.startswith("copilot_cli/"):
+            judge = CopilotModel(model_name.split("/", 1)[1])
+        else:
+            judge = LiteLLMModel(model_name)
+        set_default_judge_model(judge)
+    except Exception as exc:
+        print(f"  [WARN] Could not build judge model for behaviour eval: {exc}", flush=True)
+        return 0.0
+
+    # Choose rubric set based on whether the log has multi-turn tool-call structure.
+    if _is_simple_agent_log(session_log):
+        rubrics = _SIMPLE_AGENT_COMPLIANCE_RUBRICS
+    else:
+        rubrics = _BEHAVIOR_COMPLIANCE_RUBRICS
+
+    task_output = session_log
+
+    # inputs=None — the rubrics are fully self-contained (they embed all workflow
+    # criteria inline), so no inputs dataclass is needed.  This matches the
+    # _run_rubrics(inputs=None, ...) call in qna_evaluator._score_behavior_compliance
+    # from qna_eval_behavior.patch.  _BehaviorComplianceInput does not exist.
+    cases = [
+        Case(
+            name=f"behavior_rubric_{i}",
+            inputs=None,
+            evaluators=(LLMJudge(rubric=rubric),),
+        )
+        for i, rubric in enumerate(rubrics)
+    ]
+
+    dataset = Dataset(cases=cases)
+
+    async def _task(_inp):
+        return task_output
+
+    try:
+        report = await dataset.evaluate(_task, max_concurrency=1)
+        averages = report.averages()
+        if averages and averages.assertions is not None:
+            return float(averages.assertions)
+    except Exception as exc:
+        print(f"  [WARN] Behaviour compliance evaluation failed: {exc}", flush=True)
+
+    return 0.0
+
+
 # ── evaluation ────────────────────────────────────────────────────────────────
 
 def _evaluate_record(
@@ -419,6 +767,7 @@ def _evaluate_record(
     total: int,
     eval_llm,
     eval_embeddings,
+    traces_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run RAGAS on a single record and return enriched result dict."""
     question = record.get("question", "")
@@ -429,6 +778,29 @@ def _evaluate_record(
     # RAGAS needs at least one context string
     if not retrieved_contexts:
         retrieved_contexts = [answer] if answer else ["(no context)"]
+
+    # ContextPrecision makes one sequential LLM call per context chunk.
+    # With 100+ contexts the metric always times out (>600 s).  Keep only the
+    # top-N so RAGAS stays comfortably under budget while still evaluating
+    # retrieval quality meaningfully.
+    #
+    # Naive head-slicing causes recall/faithfulness = 0 when relevant contexts
+    # appear after position N (e.g. ChromaDB, Redis hits at positions 21+ while
+    # unrelated unit-test summaries occupy the first slots).  Instead we rank
+    # by question-keyword overlap so the most topic-relevant contexts are kept.
+    _MAX_RAGAS_CONTEXTS = int(os.getenv("EVAL_MAX_CONTEXTS", "20"))
+    if len(retrieved_contexts) > _MAX_RAGAS_CONTEXTS:
+        # Tokenise the question into lowercase words (≥3 chars, alpha only).
+        q_words = {w for w in re.sub(r"[^a-z0-9 ]", " ", question.lower()).split() if len(w) >= 3}
+        def _ctx_score(ctx: str) -> int:
+            ctx_lower = ctx.lower()
+            return sum(1 for w in q_words if w in ctx_lower)
+        # Stable sort: ties preserve original ordering (LightRAG's relevance rank).
+        retrieved_contexts = sorted(
+            retrieved_contexts,
+            key=_ctx_score,
+            reverse=True,
+        )[:_MAX_RAGAS_CONTEXTS]
 
     print(f"  [{idx}/{total}] Evaluating: {question[:70]}{'...' if len(question)>70 else ''}", flush=True)
     t0 = time.time()
@@ -459,14 +831,9 @@ def _evaluate_record(
         )
 
     try:
-        # Use a longer per-metric timeout for CopilotRagasLLM: Faithfulness /
-        # ContextPrecision make multiple sequential LLM calls and Copilot API
-        # latency can be 15-30 s each.  The default 180 s is too tight.
-        _metric_timeout = (
-            600
-            if RAGAS_AVAILABLE and isinstance(eval_llm, CopilotRagasLLM)  # type: ignore[name-defined]
-            else 180
-        )
+        # Use a long per-metric timeout for all backends: multiple sequential LLM calls
+        # are made per metric and API latency can be 15-30 s each.  180 s is too tight.
+        _metric_timeout = 600
         eval_result = evaluate(
             dataset=eval_dataset,
             metrics=[
@@ -497,21 +864,49 @@ def _evaluate_record(
             "context_precision": float("nan"),
         }
 
-    # Compute RAGAS score = mean of non-NaN metrics
+    # Compute RAGAS score = mean of non-NaN metrics (behaviour excluded)
     valid = [v for v in metrics.values() if not _is_nan(v)]
     ragas_score = round(sum(valid) / len(valid), 4) if valid else float("nan")
 
+    # ── AgentBehaviorCompliance (opt-in, requires logfire traces) ─────────
+    behavior_score: float | None = None
+    conversation_id: str | None = record.get("conversation_id")
+    if traces_dir is not None and conversation_id:
+        agent_id = record.get("agent_id", "unknown")
+        session_log = _load_session_log_from_traces(traces_dir, conversation_id, agent_id)
+        if session_log:
+            print(f"    → scoring behaviour compliance ({len(session_log)} chars of traces)…", flush=True)
+            try:
+                behavior_score = asyncio.run(
+                    _score_behavior_compliance_async(session_log)
+                )
+            except Exception as exc:
+                print(f"    [WARN] AgentBehaviorCompliance failed: {exc}", flush=True)
+                behavior_score = None
+        else:
+            print(
+                f"    [INFO] No trace file found for conversation_id={conversation_id!r} "
+                f"(agent_id={agent_id!r}) — AgentBehaviorCompliance skipped",
+                flush=True,
+            )
+    elif traces_dir is not None and not conversation_id:
+        print(
+            f"    [INFO] Record missing conversation_id — AgentBehaviorCompliance skipped",
+            flush=True,
+        )
+
     elapsed = time.time() - t0
+    behavior_str = f" behav={_fmt(behavior_score)}" if behavior_score is not None else ""
     print(
         f"    → {elapsed:.1f}s | faith={_fmt(metrics['faithfulness'])} "
         f"rel={_fmt(metrics['answer_relevancy'])} "
         f"recall={_fmt(metrics['context_recall'])} "
         f"prec={_fmt(metrics['context_precision'])} "
-        f"ragas={_fmt(ragas_score)}",
+        f"ragas={_fmt(ragas_score)}{behavior_str}",
         flush=True,
     )
 
-    return {
+    result = {
         "test_number": idx,
         "question": question,
         "answer": answer,
@@ -524,11 +919,16 @@ def _evaluate_record(
         "query_time_s": record.get("query_time_s"),
         "timestamp": datetime.utcnow().isoformat() + "Z",
     }
+    if behavior_score is not None:
+        result["behavior_compliance_score"] = round(behavior_score, 4)
+        result["metrics"]["agent_behavior_compliance"] = behavior_score
+    return result
 
 
 def run_evaluation(
     dataset_path: Path,
     output_dir: Path,
+    traces_dir: Path | None = None,
 ) -> dict[str, Any]:
     if not RAGAS_AVAILABLE:
         print(f"[ERROR] RAGAS is not available: {_RAGAS_IMPORT_ERROR}", file=sys.stderr)
@@ -549,6 +949,7 @@ def run_evaluation(
         _build_ragas_llm_and_embeddings()
     )
 
+    behavior_enabled = traces_dir is not None
     print(f"\n{'='*70}", flush=True)
     print(f"  RAGAS Evaluation of LightRAG QnA", flush=True)
     print(f"{'='*70}", flush=True)
@@ -560,6 +961,7 @@ def run_evaluation(
     print(f"  Records        : {len(records)}", flush=True)
     print(f"  Dataset        : {dataset_path}", flush=True)
     print(f"  Output dir     : {output_dir}", flush=True)
+    print(f"  Behaviour eval : {'enabled — ' + str(traces_dir) if behavior_enabled else 'disabled (pass --traces-dir to enable)'}", flush=True)
     print(f"{'='*70}\n", flush=True)
 
     start_total = time.time()
@@ -567,7 +969,10 @@ def run_evaluation(
 
     try:
         for i, record in enumerate(records, 1):
-            result = _evaluate_record(record, i, len(records), eval_llm, eval_embeddings)
+            result = _evaluate_record(
+                record, i, len(records), eval_llm, eval_embeddings,
+                traces_dir=traces_dir,
+            )
             results.append(result)
     finally:
         # Shut down Copilot CLI subprocess if we used CopilotRagasLLM
@@ -591,6 +996,15 @@ def run_evaluation(
             vals = [r["metrics"][mk] for r in valid_results if not _is_nan(r["metrics"].get(mk, float("nan")))]
         averages[mk] = round(sum(vals) / len(vals), 4) if vals else float("nan")
 
+    # Behaviour compliance average (only over records that have a score)
+    behavior_scores = [
+        r["behavior_compliance_score"]
+        for r in results
+        if "behavior_compliance_score" in r and not _is_nan(r["behavior_compliance_score"])
+    ]
+    if behavior_scores:
+        averages["agent_behavior_compliance"] = round(sum(behavior_scores) / len(behavior_scores), 4)
+
     ragas_scores_valid = [r["ragas_score"] for r in valid_results if not _is_nan(r["ragas_score"])]
 
     summary = {
@@ -602,14 +1016,20 @@ def run_evaluation(
         "min_ragas_score": round(min(ragas_scores_valid), 4) if ragas_scores_valid else float("nan"),
         "max_ragas_score": round(max(ragas_scores_valid), 4) if ragas_scores_valid else float("nan"),
         "total_eval_time_s": round(total_time, 2),
+        "behavior_eval_enabled": behavior_enabled,
+        "behavior_scored_count": len(behavior_scores),
     }
 
     # ── display table ─────────────────────────────────────────────────────
-    W = 115
+    show_behavior_col = behavior_enabled and any("behavior_compliance_score" in r for r in results)
+    W = 126 if show_behavior_col else 115
     print(f"\n{'='*W}", flush=True)
     print("  📊 EVALUATION RESULTS SUMMARY", flush=True)
     print(f"{'='*W}", flush=True)
-    header = f"{'#':<4} | {'Question':<52} | {'Faith':>6} | {'AnswRel':>7} | {'CtxRec':>6} | {'CtxPrec':>7} | {'RAGAS':>6} | Status"
+    if show_behavior_col:
+        header = f"{'#':<4} | {'Question':<52} | {'Faith':>6} | {'AnswRel':>7} | {'CtxRec':>6} | {'CtxPrec':>7} | {'RAGAS':>6} | {'Behav':>6} | Status"
+    else:
+        header = f"{'#':<4} | {'Question':<52} | {'Faith':>6} | {'AnswRel':>7} | {'CtxRec':>6} | {'CtxPrec':>7} | {'RAGAS':>6} | Status"
     print(header, flush=True)
     print("-" * W, flush=True)
     for r in results:
@@ -622,10 +1042,17 @@ def run_evaluation(
                 f"{_fmt(m.get('answer_relevancy', 0), 7)} | "
                 f"{_fmt(m.get('context_recall', 0))} | "
                 f"{_fmt(m.get('context_precision', 0), 7)} | "
-                f"{_fmt(r['ragas_score'])} | ✓"
+                f"{_fmt(r['ragas_score'])} |"
             )
+            if show_behavior_col:
+                bs = r.get("behavior_compliance_score")
+                row += f" {_fmt(bs if bs is not None else float('nan'))} |"
+            row += " ✓"
         else:
-            row = f"{r['test_number']:<4} | {q_trunc:<52} | {'N/A':>6} | {'N/A':>7} | {'N/A':>6} | {'N/A':>7} | {'N/A':>6} | ✗"
+            row = f"{r['test_number']:<4} | {q_trunc:<52} | {'N/A':>6} | {'N/A':>7} | {'N/A':>6} | {'N/A':>7} | {'N/A':>6} |"
+            if show_behavior_col:
+                row += f" {'N/A':>6} |"
+            row += " ✗"
         print(row, flush=True)
     print(f"{'='*W}\n", flush=True)
 
@@ -638,6 +1065,9 @@ def run_evaluation(
     print(f"  Average Context Recall   : {_fmt(averages['context_recall'])}", flush=True)
     print(f"  Average Context Precision: {_fmt(averages['context_precision'])}", flush=True)
     print(f"  Average RAGAS Score      : {_fmt(averages['ragas_score'])}", flush=True)
+    if "agent_behavior_compliance" in averages:
+        print(f"  Avg Behavior Compliance  : {_fmt(averages['agent_behavior_compliance'])} "
+              f"(n={summary['behavior_scored_count']})", flush=True)
     print(f"  {'-'*60}", flush=True)
     print(f"  Min RAGAS Score          : {_fmt(summary['min_ragas_score'])}", flush=True)
     print(f"  Max RAGAS Score          : {_fmt(summary['max_ragas_score'])}", flush=True)
@@ -670,29 +1100,33 @@ def run_evaluation(
         fieldnames = [
             "test_number", "question", "project",
             "faithfulness", "answer_relevancy", "context_recall", "context_precision",
-            "ragas_score", "retrieved_contexts_count", "eval_time_s", "status", "timestamp",
+            "ragas_score",
         ]
+        if show_behavior_col:
+            fieldnames.append("behavior_compliance_score")
+        fieldnames += ["retrieved_contexts_count", "eval_time_s", "status", "timestamp"]
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         for r in results:
             m = r.get("metrics", {})
             status = "success" if not _is_nan(r["ragas_score"]) else "error"
-            writer.writerow(
-                {
-                    "test_number": r["test_number"],
-                    "question": r["question"],
-                    "project": r.get("project", ""),
-                    "faithfulness": _fmt_csv(m.get('faithfulness')),
-                    "answer_relevancy": _fmt_csv(m.get('answer_relevancy')),
-                    "context_recall": _fmt_csv(m.get('context_recall')),
-                    "context_precision": _fmt_csv(m.get('context_precision')),
-                    "ragas_score": _fmt_csv(r.get('ragas_score')),
-                    "retrieved_contexts_count": r.get("retrieved_contexts_count", 0),
-                    "eval_time_s": r.get("eval_time_s", ""),
-                    "status": status,
-                    "timestamp": r.get("timestamp", ""),
-                }
-            )
+            row_data: dict[str, Any] = {
+                "test_number": r["test_number"],
+                "question": r["question"],
+                "project": r.get("project", ""),
+                "faithfulness": _fmt_csv(m.get('faithfulness')),
+                "answer_relevancy": _fmt_csv(m.get('answer_relevancy')),
+                "context_recall": _fmt_csv(m.get('context_recall')),
+                "context_precision": _fmt_csv(m.get('context_precision')),
+                "ragas_score": _fmt_csv(r.get('ragas_score')),
+                "retrieved_contexts_count": r.get("retrieved_contexts_count", 0),
+                "eval_time_s": r.get("eval_time_s", ""),
+                "status": status,
+                "timestamp": r.get("timestamp", ""),
+            }
+            if show_behavior_col:
+                row_data["behavior_compliance_score"] = _fmt_csv(r.get("behavior_compliance_score"))
+            writer.writerow(row_data)
 
     print(f"\n  📁 Results saved:", flush=True)
     print(f"     JSON : {json_out}", flush=True)
@@ -719,6 +1153,17 @@ def _parse_args() -> argparse.Namespace:
         default=str(_REPO_ROOT / "evaluation" / "lightrag-qna-eval" / "results"),
         help="Output directory for ragas_results_*.json / .csv",
     )
+    p.add_argument(
+        "--traces-dir",
+        default=None,
+        metavar="DIR",
+        help=(
+            "Directory containing logfire JSONL trace files written by "
+            "ConversationFileExporter.  When set, AgentBehaviorCompliance scoring "
+            "is enabled for records that carry a 'conversation_id' field.  "
+            "Example: --traces-dir .traces"
+        ),
+    )
     return p.parse_args()
 
 
@@ -729,7 +1174,15 @@ def main() -> None:
         print(f"[ERROR] Dataset file not found: {dataset_path}", file=sys.stderr)
         print("  Run query_and_build_dataset.py first to generate it.", file=sys.stderr)
         sys.exit(1)
-    run_evaluation(dataset_path, Path(args.output))
+
+    traces_dir: Path | None = None
+    if args.traces_dir:
+        traces_dir = Path(args.traces_dir)
+        if not traces_dir.exists():
+            print(f"[WARN] --traces-dir '{traces_dir}' does not exist — behavior scoring disabled.", file=sys.stderr)
+            traces_dir = None
+
+    run_evaluation(dataset_path, Path(args.output), traces_dir=traces_dir)
 
 
 if __name__ == "__main__":

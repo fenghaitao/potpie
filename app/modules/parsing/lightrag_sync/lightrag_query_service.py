@@ -182,6 +182,10 @@ async def _litellm_llm_model_func(
 
     import litellm
 
+    # Silently drop parameters unsupported by the target model (e.g.
+    # temperature != 1 for gpt-5 family models).
+    litellm.drop_params = True
+
     messages: list[dict[str, str]] = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})

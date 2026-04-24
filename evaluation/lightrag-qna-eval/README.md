@@ -13,7 +13,7 @@ This folder contains a complete **4-step evaluation pipeline** that:
 
 ```
 evaluation/lightrag-qna-eval/
-├── run_eval.sh                   ← Shell entry point (runs the whole pipeline)
+├── run_mixed_eval.sh             ← Shell entry point (runs the whole pipeline)
 ├── eval_pipeline.py              ← Unified Python pipeline script (Steps 1–4)
 ├── query_and_build_dataset.py    ← Step 3: Query LightRAG, build eval dataset
 ├── evaluate_with_ragas.py        ← Step 4: Run RAGAS metrics
@@ -57,7 +57,7 @@ uv pip install --python .venv/bin/python ragas datasets langchain-community ligh
 
 ```bash
 source .env
-bash evaluation/lightrag-qna-eval/run_eval.sh
+bash evaluation/lightrag-qna-eval/run_mixed_eval.sh
 ```
 
 This will:
@@ -70,10 +70,10 @@ This will:
 
 ```bash
 # Already parsed? Skip Step 1
-bash evaluation/lightrag-qna-eval/run_eval.sh --skip-parse
+bash evaluation/lightrag-qna-eval/run_mixed_eval.sh --skip-parse
 
 # Already parsed + ingested? Skip Steps 1 & 2
-bash evaluation/lightrag-qna-eval/run_eval.sh --skip-parse --skip-ingest
+bash evaluation/lightrag-qna-eval/run_mixed_eval.sh --skip-parse --skip-ingest
 
 # Re-run evaluation on existing query results (no LightRAG call needed)
 .venv/bin/python evaluation/lightrag-qna-eval/evaluate_with_ragas.py \
@@ -125,15 +125,18 @@ Two backends are supported. The backend is selected automatically based on wheth
 
 ## 📊 RAGAS Metrics
 
-All four core RAGAS metrics are computed, matching the upstream LightRAG evaluation framework:
+All four core RAGAS metrics are computed, matching the upstream LightRAG evaluation framework.  An optional fifth metric, **AgentBehaviorCompliance**, can be enabled when logfire JSONL traces are available (see below).
 
-| Metric | What it measures | Target |
-|---|---|---|
-| **Faithfulness** | Are answers grounded in retrieved context? Detects hallucinations. | ≥ 0.80 |
-| **Answer Relevancy** | Does the answer address the question? | ≥ 0.80 |
-| **Context Recall** | Was all relevant information retrieved? | ≥ 0.80 |
-| **Context Precision** | Are retrieved passages clean (low noise)? | ≥ 0.80 |
-| **RAGAS Score** | Average of the four metrics above | ≥ 0.80 |
+| Metric | What it measures | Target | Required |
+|---|---|---|---|
+| **Faithfulness** | Are answers grounded in retrieved context? Detects hallucinations. | ≥ 0.80 | always |
+| **Answer Relevancy** | Does the answer address the question? | ≥ 0.80 | always |
+| **Context Recall** | Was all relevant information retrieved? | ≥ 0.80 | always |
+| **Context Precision** | Are retrieved passages clean (low noise)? | ≥ 0.80 | always |
+| **RAGAS Score** | Average of the four metrics above | ≥ 0.80 | — |
+| **AgentBehaviorCompliance** | Did the agent follow its QnA workflow? (question analysis, code-navigation tool usage, todo tracking, structured formatting, QA completeness) | ≥ 0.80 | opt-in |
+
+> **AgentBehaviorCompliance** is opt-in and **separate** from the RAGAS Score.  It requires logfire JSONL trace files (written by the `ConversationFileExporter` from `logfire.patch`) and a `conversation_id` field on each dataset record.  Enable it by passing `--traces-dir .traces` to `evaluate_with_ragas.py`.  The 5 rubrics are fully self-contained — they embed all QnA workflow criteria inline, so no agent prompt file is needed. Each rubric is scored by the same `pydantic_evals` LLMJudge pipeline used by the `potpie-evaluator` skill.
 
 ### Score Interpretation
 
@@ -222,6 +225,12 @@ The intermediate `results/eval_dataset.json` produced by Step 3 adds:
 # Step 4 only – run RAGAS on existing dataset
 .venv/bin/python evaluation/lightrag-qna-eval/evaluate_with_ragas.py \
     --dataset evaluation/lightrag-qna-eval/results/eval_dataset.json
+
+# Step 4 with AgentBehaviorCompliance scoring enabled
+# (requires logfire.patch applied + .traces/ dir written by ConversationFileExporter)
+.venv/bin/python evaluation/lightrag-qna-eval/evaluate_with_ragas.py \
+    --dataset evaluation/lightrag-qna-eval/results/eval_dataset.json \
+    --traces-dir .traces
 ```
 
 ---
@@ -237,3 +246,6 @@ The intermediate `results/eval_dataset.json` produced by Step 3 adds:
 | `LightRAG ingest skipped: no_docstring_nodes` | Run inference step first (`parse repo` without `--no-lightrag`) |
 | Context Precision shows NaN | Normal with small context sets; RAGAS needs ≥1 retrieved context |
 | `LM returned 1 generations instead of 3` | Rate limit issue; set `EVAL_LLM_MAX_RETRIES=10` |
+| `AgentBehaviorCompliance` skipped for all records | Pass `--traces-dir .traces` and ensure `logfire.patch` is applied so `.traces/<agent_id>/<conv_id>.jsonl` files are written during the query step |
+| `AgentBehaviorCompliance` skipped for some records | Those records are missing a `conversation_id` field — re-run the query step with logfire tracing active (unset `LOGFIRE_TOKEN` to trigger the file exporter) |
+| `pydantic_evals not available` | `uv pip install --python .venv/bin/python pydantic-evals` |

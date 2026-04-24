@@ -87,7 +87,16 @@ def _run_cli(*args: str, check: bool = True) -> subprocess.CompletedProcess:
 
 
 def _resolve_project_id_after_parse(user_id: str, repo_path: str, branch: str) -> str | None:
-    """Look up the project ID from the database for the given repo + branch."""
+    """Look up the project ID from the database for the given repo + branch.
+
+    Match order:
+      1. repo_name + branch exact match
+      2. repo_name substring match (any branch)
+      3. If repo_path is the default placeholder (link-to-lightrag-repo) or the
+         directory does not exist, also try matching any project whose repo_name
+         contains "lightrag" — so ``--skip-parse`` finds the right project even
+         when no symlink is set up.
+    """
     try:
         import app.core.models  # noqa: F401 – register ORM mappers
         from app.core.database import SessionLocal
@@ -104,15 +113,30 @@ def _resolve_project_id_after_parse(user_id: str, repo_path: str, branch: str) -
 
             repo_name = Path(repo_path).resolve().name
             for p in projects:
-                p_repo = getattr(p, "repo_name", "") or ""
-                p_branch = getattr(p, "branch_name", "") or ""
+                p_repo = (p.get("repo_name") if isinstance(p, dict) else getattr(p, "repo_name", None)) or ""
+                p_branch = (p.get("branch_name") if isinstance(p, dict) else getattr(p, "branch_name", None)) or ""
+                p_id = (p.get("id") if isinstance(p, dict) else getattr(p, "id", None))
                 if repo_name.lower() in p_repo.lower() and branch == p_branch:
-                    return str(p.id)
-            # Fallback: match repo name only
+                    return str(p_id)
+            # Fallback: match repo name only (both directions: repo_name
+            # substring of p_repo, or p_repo substring of repo_name, so
+            # e.g. "LightRAG" matches "lightrag-dev" and vice-versa)
             for p in projects:
-                p_repo = getattr(p, "repo_name", "") or ""
-                if repo_name.lower() in p_repo.lower():
-                    return str(p.id)
+                p_repo = (p.get("repo_name") if isinstance(p, dict) else getattr(p, "repo_name", None)) or ""
+                p_id = (p.get("id") if isinstance(p, dict) else getattr(p, "id", None))
+                if (repo_name.lower() in p_repo.lower()
+                        or p_repo.lower() in repo_name.lower()):
+                    return str(p_id)
+            # Last-resort: if the repo path does not exist on disk (e.g. the
+            # default symlink was never created), search for any project whose
+            # repo_name contains "lightrag".  Avoids picking whatever happens
+            # to be the last-used project in ~/.potpie/config.yaml.
+            if not Path(repo_path).resolve().exists():
+                for p in projects:
+                    p_repo = (p.get("repo_name") if isinstance(p, dict) else getattr(p, "repo_name", None)) or ""
+                    p_id = (p.get("id") if isinstance(p, dict) else getattr(p, "id", None))
+                    if "lightrag" in p_repo.lower():
+                        return str(p_id)
         finally:
             db.close()
     except Exception as e:
@@ -184,6 +208,7 @@ def step_query_subprocess(
     dataset_path: Path,
     output_path: Path,
     mode: str,
+    enable_logfire: bool = False,
 ) -> None:
     """Run query_and_build_dataset.py as a subprocess (avoids import cycle)."""
     _sep("STEP 3 – Querying LightRAG for each question")
@@ -197,6 +222,8 @@ def step_query_subprocess(
         "--output", str(output_path),
         "--mode", mode,
     ]
+    if enable_logfire:
+        cmd.append("--logfire")
     print(f"  $ {' '.join(cmd)}", flush=True)
     result = subprocess.run(cmd, cwd=str(_REPO_ROOT), check=False)
     if result.returncode != 0:
@@ -205,7 +232,11 @@ def step_query_subprocess(
     print("  ✅ Dataset built.", flush=True)
 
 
-def step_evaluate_subprocess(dataset_path: Path, output_dir: Path) -> None:
+def step_evaluate_subprocess(
+    dataset_path: Path,
+    output_dir: Path,
+    traces_dir: Path | None = None,
+) -> None:
     """Run evaluate_with_ragas.py as a subprocess."""
     _sep("STEP 4 – RAGAS evaluation")
     python = str(_REPO_ROOT / ".venv" / "bin" / "python")
@@ -215,6 +246,8 @@ def step_evaluate_subprocess(dataset_path: Path, output_dir: Path) -> None:
         "--dataset", str(dataset_path),
         "--output", str(output_dir),
     ]
+    if traces_dir is not None:
+        cmd += ["--traces-dir", str(traces_dir)]
     print(f"  $ {' '.join(cmd)}", flush=True)
     result = subprocess.run(cmd, cwd=str(_REPO_ROOT), check=False)
     if result.returncode != 0:
@@ -252,8 +285,32 @@ def _parse_args() -> argparse.Namespace:
                    help="Skip LightRAG ingest step")
     p.add_argument("--skip-query", action="store_true",
                    help="Skip query step (use existing eval_dataset.json from a previous run)")
+    p.add_argument("--skip-eval", action="store_true",
+                   help="Skip RAGAS evaluation step (Steps 1-3 only)")
     p.add_argument("--force-parse", action="store_true",
                    help="Pass --force to the parser")
+    p.add_argument(
+        "--traces-dir",
+        default=None,
+        metavar="DIR",
+        help=(
+            "Directory containing logfire JSONL trace files written by the "
+            "ConversationFileExporter (logfire.patch). "
+            "Enables AgentBehaviorCompliance scoring in RAGAS evaluation. "
+            "Example: --traces-dir .traces"
+        ),
+    )
+    p.add_argument(
+        "--logfire",
+        action="store_true",
+        default=False,
+        help=(
+            "Enable OTEL/logfire tracing during Step 3 (query). "
+            "Unsets LOGFIRE_TOKEN so spans are written to disk instead of the cloud, "
+            "creates the traces directory, and auto-populates --traces-dir for Step 4. "
+            "Requires LOGFIRE_TOKEN to be unset (or will be unset automatically)."
+        ),
+    )
     return p.parse_args()
 
 
@@ -287,6 +344,17 @@ def main() -> None:
     print(f"  skip-parse : {args.skip_parse}", flush=True)
     print(f"  skip-ingest: {args.skip_ingest}", flush=True)
     print(f"  skip-query : {args.skip_query}", flush=True)
+    print(f"  skip-eval  : {args.skip_eval}", flush=True)
+    traces_dir = Path(args.traces_dir) if args.traces_dir else None
+    # --logfire: force file-exporter mode and auto-populate traces_dir
+    if args.logfire:
+        os.environ.pop("LOGFIRE_TOKEN", None)
+        default_traces = _REPO_ROOT / ".traces"
+        default_traces.mkdir(parents=True, exist_ok=True)
+        if traces_dir is None:
+            traces_dir = default_traces
+    print(f"  logfire    : {args.logfire}", flush=True)
+    print(f"  traces-dir : {traces_dir or '(disabled — pass --traces-dir or --logfire to enable AgentBehaviorCompliance)'}", flush=True)
     _sep()
 
     project_id = args.project_id or os.getenv("LIGHTRAG_PROJECT_ID", "").strip() or None
@@ -304,6 +372,15 @@ def main() -> None:
                 print(f"  Resolved project ID: {project_id}", flush=True)
 
     # Fallback resolution strategies
+    if not project_id and _needs_project_id:
+        # Try DB lookup by repo name even when --skip-parse is passed.
+        # This ensures the correct project is selected when multiple projects
+        # exist (e.g. avoid picking the "last used" project from config which
+        # may be a completely different repo than the one we're evaluating).
+        project_id = _resolve_project_id_after_parse(args.user_id, repo_path, branch)
+        if project_id:
+            print(f"  Resolved project ID from DB: {project_id}", flush=True)
+
     if not project_id and _needs_project_id:
         project_id = _get_last_project_from_config()
         if project_id:
@@ -333,6 +410,7 @@ def main() -> None:
             dataset_path=dataset_path,
             output_path=eval_dataset_path,
             mode=args.mode,
+            enable_logfire=args.logfire,
         )
     else:
         if not eval_dataset_path.exists():
@@ -346,7 +424,11 @@ def main() -> None:
         print(f"  Skipping query step; using existing {eval_dataset_path}", flush=True)
 
     # ── STEP 4: Evaluate ──────────────────────────────────────────────────
-    step_evaluate_subprocess(eval_dataset_path, output_dir)
+    if args.skip_eval:
+        _sep("STEP 4 – RAGAS evaluation (skipped)")
+        print("  Skipping evaluation step (--skip-eval set).", flush=True)
+    else:
+        step_evaluate_subprocess(eval_dataset_path, output_dir, traces_dir=traces_dir)
 
     total = time.time() - start_pipeline
     _sep()
