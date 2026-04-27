@@ -362,7 +362,11 @@ CELERY_PID=$!
 echo "$CELERY_PID" > "${SESSION_DIR}/${POTPIE_USER}.celery.pid"
 
 echo "Starting Phoenix tracing server on port ${PHOENIX_PORT} (gRPC: ${PHOENIX_GRPC_PORT})..."
-PHOENIX_PORT="${PHOENIX_PORT}" PHOENIX_GRPC_PORT="${PHOENIX_GRPC_PORT}" .venv/bin/phoenix serve &
+# Use a per-user working directory so multiple users on the same machine don't
+# collide on the shared /tmp/.arize-phoenix directory (PermissionError: [Errno 13]).
+PHOENIX_PORT="${PHOENIX_PORT}" PHOENIX_GRPC_PORT="${PHOENIX_GRPC_PORT}" \
+  PHOENIX_WORKING_DIR="/tmp/.arize-phoenix-${POTPIE_USER}" \
+  .venv/bin/phoenix serve &
 PHOENIX_PID=$!
 echo "$PHOENIX_PID" > "${SESSION_DIR}/${POTPIE_USER}.phoenix.pid"
 
