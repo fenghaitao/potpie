@@ -1,266 +1,138 @@
 ---
 name: lightrag-apps
 description: Index any code repository into a LightRAG knowledge graph and query it with natural language. Supports hybrid, global, and local query modes.
-homepage: https://github.com/fenghaitao/repowiki
+homepage: https://github.com/intel-sandbox/potpie
 metadata: {"clawdbot":{"emoji":"📚","requires":{"bins":["uv"]}}}
 ---
 
-# spec-graph - LightRAG Knowledge Graph
+# LightRAG Spec Indexing & Querying (`pydantic-deep spec`)
 
-Index any code repository into a LightRAG knowledge graph and query it with natural language.
+Index specification documents into a LightRAG knowledge graph and query them with natural language using the `pydantic-deep spec` command.
 
 ## Quick Start
 
-### Index and Query a Repository
 ```bash
-# Test setup
-uv run --directory {baseDir} spec-graph test
+# Register a project and index spec files
+pydantic-deep spec index --path /path/to/docs --project-name my-spec --local
 
-# Index repository
-uv run --directory {baseDir} spec-graph index --repo /path/to/project
-
-# Query the indexed graph
-uv run --directory {baseDir} spec-graph query "Tell me about X"
+# Query the indexed spec
+pydantic-deep spec query "Tell me about X" --project-id <id> --local
 ```
-
-### Index Specific Repository
-```bash
-uv run --directory {baseDir} spec-graph index --repo /path/to/project
-```
-
-## Features
-
-✅ **Works with any repository** - Not limited to specific projects
-✅ **Auto-detects repo name** - From git remote or directory name
-✅ **Works out of the box** - Uses GitHub Copilot models by default
-✅ **Maximum parallel processing** - Optimized for GitHub Copilot Business
-✅ **Persistent .venv** - Fast execution with managed dependencies
-✅ **Smart query modes** - global, local, hybrid
 
 ## Commands
 
-### Test Setup
-```bash
-uv run --directory {baseDir} spec-graph test
-```
-Validates configuration, checks dependencies, and verifies repository access.
+### `spec index` — Index documents
 
-### Index Repository
-```bash
-# Index current directory
-uv run --directory {baseDir} spec-graph index
+Reads all readable files under each `--path` (optionally filtered by `--ext`) and inserts their text into the project's LightRAG workspace.
 
-# Index specific repository
-uv run --directory {baseDir} spec-graph index --repo /path/to/project
-
-# Custom working directory (also accepts -s)
-uv run --directory {baseDir} spec-graph index --working-dir ./my-graph
-```
-
-### Query Knowledge Graph
-
-Query an already-indexed graph directory.
+If `--project-name` is given and the project doesn't exist yet, it is registered automatically.
 
 ```bash
-# Query using the default working directory (./spec_graph_storage)
-uv run --directory {baseDir} spec-graph query "Tell me about watchdog timer"
+# Index a single file
+pydantic-deep spec index \
+  --path /path/to/DML_1.4_Specification.md \
+  --project-name simics-kb \
+  --local
 
-# Query a specific graph directory (--working-dir / -s)
-uv run --directory {baseDir} spec-graph query -s /path/to/graph-dir "Tell me about watchdog timer"
+# Index a directory, markdown files only
+pydantic-deep spec index \
+  --path /path/to/docs \
+  --ext md \
+  --project-name simics-kb \
+  --local
 
-# Workspace-relative path works when called via uv run --directory
-uv run --directory {baseDir} spec-graph query -s imh-punit-merged-graph/ "Explain the reset sequence"
+# Index multiple paths
+pydantic-deep spec index \
+  --path /path/to/docs \
+  --path /path/to/specs \
+  --ext md --ext rst \
+  --project-name simics-kb \
+  --local
 
-# Use a different query mode (default: hybrid)
-uv run --directory {baseDir} spec-graph query -s ./my-graph --mode local "How does X work?"
-uv run --directory {baseDir} spec-graph query -s ./my-graph -m global "What are the main components?"
+# Use an existing project by ID
+pydantic-deep spec index \
+  --path /path/to/docs \
+  --project-id <project-id> \
+  --local
 ```
 
 **Options:**
 
 | Flag | Short | Description | Default |
 |------|-------|-------------|---------|
-| `--working-dir` | `-s` | Path to LightRAG graph directory (must already exist) | `./spec_graph_storage` |
-| `--mode` | `-m` | Query mode: `local`, `global`, `hybrid` | `hybrid` |
+| `--path` | `-P` | File or directory to index (repeatable) | *(required)* |
+| `--project-name` | `-n` | Project name — auto-registers if not found | — |
+| `--project-id` | `-p` | Existing project ID | — |
+| `--ext` | `-e` | Extension filter, e.g. `--ext md` (repeatable) | all files |
+| `--user-id` | | LightRAG workspace user ID | `defaultuser` |
+| `--local` | | Use in-process PotpieRuntime (required for LightRAG) | `false` |
 
-> **Note:** `--working-dir` must point to a directory previously built by `spec-graph index`. The command exits with a configuration error if the directory does not exist.
-
-## Configuration
-
-### Environment Variables (Optional)
+### `spec query` — Query the knowledge graph
 
 ```bash
-export REPO_PATH="/path/to/project"
-export WORKING_DIR="./spec_graph_storage"
-export WORKSPACE=""                      # subfolder inside WORKING_DIR (default: empty)
-export REPO_NAME="My Project"
-export LLM_MODEL="github_copilot/gpt-4o"
-export EMBEDDING_MODEL="github_copilot/text-embedding-3-small"
-export API_KEY="oauth2"                  # override Copilot oauth token
+# Basic query
+pydantic-deep spec query "What is DML?" \
+  --project-id <project-id> \
+  --local
+
+# Choose query mode
+pydantic-deep spec query "Explain the reset sequence" \
+  --project-id <project-id> \
+  --mode local \
+  --local
 ```
 
-### Default Configuration
+**Options:**
 
-Uses GitHub Copilot models by default (free with GitHub Copilot license):
-
-- **LLM Model**: `github_copilot/gpt-4o` (128K context)
-- **Embedding Model**: `github_copilot/text-embedding-3-small`
-- **API Key**: `oauth2` (automatic with GitHub Copilot)
-- **Working Directory**: `./spec_graph_storage`
-- **Workspace**: *(empty)* — graph files written directly into working_dir
+| Flag | Short | Description | Default |
+|------|-------|-------------|---------|
+| `--project-id` | `-p` | Project ID to query *(required)* | — |
+| `--mode` | `-m` | Query mode: `local`, `global`, `hybrid`, `mix`, `naive`, `bypass` | `hybrid` |
+| `--user-id` | | LightRAG workspace user ID | `defaultuser` |
+| `--local` | | Use in-process PotpieRuntime (required for LightRAG) | `false` |
 
 ## Query Modes
 
-The `query` command supports these modes:
+- **hybrid** *(default)* — Combines keyword and vector search; best general-purpose
+- **local** — Focus on locally connected nodes around matched entities
+- **global** — Search across the entire knowledge graph
+- **mix** — Merges local and global results
+- **naive** — Direct vector similarity only; no graph traversal
+- **bypass** — Pass query directly to the LLM without graph retrieval
 
-- **hybrid** *(default)* - Balance breadth and depth; combines keyword and vector search
-- **global** - Search across the entire knowledge graph
-- **local** - Focus on locally connected nodes around the matched entities
+## Prerequisites
 
-## Performance
+- `pydantic-deep` CLI installed (`pip install -e pydantic-deepagents/`)
+- Potpie databases running (Neo4j, Postgres, Redis) — or use `--local` with environment variables set
+- LLM configured via `LIGHTRAG_QUERY_MODEL` env var (e.g. `copilot_cli/gpt-4o`)
+- Embedding model configured via `LIGHTRAG_EMBEDDING_MODEL` env var
 
-**Indexing**: First-time indexing may take longer for large repositories
-**Parallelism**: Optimized for GitHub Copilot Business (48/96/48 concurrent calls)
-
-## Examples
-
-### Index and Query Your Own Project
-```bash
-uv run --directory /path/to/lightrag-apps spec-graph index --repo /path/to/your/project
-uv run --directory /path/to/lightrag-apps spec-graph query "What does this project do?"
-```
-
-### Re-index After Code Changes
-```bash
-uv run --directory {baseDir} spec-graph index --repo /path/to/project
-uv run --directory {baseDir} spec-graph query "What changed recently?"
-```
-
-## File Support
-
-By default, indexes:
-- **Python files**: `.py`
-- **Markdown files**: `.md`
-- **Text files**: `.txt`
-
-Skips files smaller than 50 bytes (configurable via `MIN_FILE_SIZE` environment variable).
-
-## Troubleshooting
-
-### Check Setup
-```bash
-uv run --directory {baseDir} spec-graph test
-```
-
-### Common Issues
-
-**Repository not found**
-```bash
-# Specify path explicitly
-uv run --directory {baseDir} spec-graph index --repo /full/path/to/project
-```
-
-**Import errors**
-**GitHub Copilot not working**
-- Ensure you have an active GitHub Copilot license
-- Check that you're signed in to GitHub in your IDE
-- Try using a different model by setting the `LLM_MODEL` environment variable, for example: `LLM_MODEL=gpt-5-mini`
-
-## Output Files
-
-After indexing, you'll find:
-
-```
-spec_graph_storage/         # Knowledge graph storage
-  ├── kv_store_*.json     # Entity / relation / chunk key-value stores
-  ├── vdb_*.json          # Vector DB files (entities, relationships, chunks)
-  ├── graph_chunk_entity_relation.graphml
-  └── ...                 # (Stored directly here when WORKSPACE is empty)
-```
-
-> If `WORKSPACE` is set, graph files are written to `spec_graph_storage/<workspace>/` instead.
-
-## Advanced Usage
-
-### Custom Parallel Processing
+## Environment Variables
 
 ```bash
-export MAX_PARALLEL_INSERT=48
-export LLM_MODEL_MAX_ASYNC=96
-export EMBEDDING_FUNC_MAX_ASYNC=48
-uv run --directory {baseDir} spec-graph index --repo /path/to/project
+export LIGHTRAG_WORKING_DIR="./lightrag_storage"   # where LightRAG stores graph files
+export LIGHTRAG_QUERY_MODEL="copilot_cli/gpt-4o"  # LLM for entity extraction & querying
+export LIGHTRAG_EMBEDDING_MODEL="text-embedding-3-small"
+export LIGHTRAG_EMBEDDING_DIM=1536
+export NEO4J_URI="bolt://localhost:7687"
+export POSTGRES_SERVER="localhost"
 ```
 
-### Custom File Extensions
+## Output
 
-Edit the script's `code_extensions` configuration to include additional file types.
+After `spec index`, LightRAG graph files are written to:
 
-### Multiple Workspaces
-
-The `WORKSPACE` env var (or `--working-dir` pointing to different directories) lets you
-maintain separate graphs for different projects or branches:
-
-```bash
-# Index into a named subdirectory
-export WORKSPACE="experimental"
-export WORKING_DIR="./spec_graph_storage"
-uv run --directory {baseDir} spec-graph index --repo /path/to/project
-# Files land in ./spec_graph_storage/experimental/
-
-# Or simply use different --working-dir paths
-uv run --directory {baseDir} spec-graph index --repo projectA --working-dir ./graph-A
-uv run --directory {baseDir} spec-graph index --repo projectB --working-dir ./graph-B
-uv run --directory {baseDir} spec-graph query -s ./graph-A "What does projectA do?"
-uv run --directory {baseDir} spec-graph query -s ./graph-B "What does projectB do?"
+```
+$LIGHTRAG_WORKING_DIR/<user_id>__<project_id>/
+  ├── kv_store_*.json          # chunk / entity / relation key-value stores
+  ├── vdb_*.json               # vector DB files
+  └── graph_chunk_entity_relation.graphml
 ```
 
-## Integration
-
-### Git Hooks
-
-Add to `.git/hooks/post-commit`:
-```bash
-#!/bin/bash
-uv run --directory /path/to/lightrag-apps spec-graph index
+The workspace key is printed after each successful index run:
+```
+Done. inserted=1 document(s)
+Workspace: defaultuser__<project-id>
+Set as default: pydantic-deep config set potpie_project_id <project-id>
 ```
 
-## Technical Details
-
-**Built with:**
-- [LightRAG](https://github.com/HKUDS/LightRAG) - Knowledge graph framework
-- GitHub Copilot models - LLM and embeddings
-- NetworkX - Graph operations
-- Nano-VectorDB - Vector storage
-
-**Architecture:**
-1. **Indexer** - Scans repository, builds knowledge graph
-2. **Knowledge Graph** - Stores entities, relationships, and context
-
-**Dependencies:**
-- Managed via `pyproject.toml`
-- 11 direct dependencies including LightRAG, OpenAI, LiteLLM
-- ~114 total packages (including transitive dependencies)
-- Persistent `.venv` for fast execution
-
-**Package Structure:**
-```
-lightrag-apps/
-├── pyproject.toml           # Project configuration
-├── lightrag_apps/           # Package directory
-│   ├── __init__.py
-│   └── spec_graph.py          # Main script
-└── .venv/                   # Created automatically by uv run
-```
-
-## References
-
-See `references/` directory for additional documentation:
-- Query modes and strategies
-- Performance optimization
-- Prompt customization
-- Knowledge graph structure
-
-## Related Skills
-
-- **nl-cypher** - Query a Neo4j knowledge graph with natural language
-- **repowiki** skill - Generate Markdown wiki pages from source structure

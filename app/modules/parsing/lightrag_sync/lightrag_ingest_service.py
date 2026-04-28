@@ -22,6 +22,24 @@ from app.modules.utils.logger import setup_logger
 
 logger = setup_logger(__name__)
 
+# ---------------------------------------------------------------------------
+# Canonical naming guidance injected into every entity-extraction call.
+# Ensures the LLM uses consistent, spec-verbatim names rather than ad-hoc
+# abbreviations, which is the main cause of divergent graphs across similar
+# specifications.
+# ---------------------------------------------------------------------------
+_CANONICAL_NAMING_GUIDANCE = (
+    "Entity naming rules (MUST follow for consistency across specs):\n"
+    "1. Use the exact register / field / signal name as written in the document "
+    "(e.g. 'TRANSMIT_FIFO_CONTROL' not 'TX_FIFO_CTRL').\n"
+    "2. Never abbreviate names that are spelled out in full in the source text.\n"
+    "3. Use UPPER_SNAKE_CASE for all entity names (e.g. 'USB_CONTROLLER', 'AXI_DATA_BUS').\n"
+    "4. For numbered instances (e.g. 'FIFO 0', 'CHANNEL 1') keep the number "
+    "as a suffix separated by an underscore: 'FIFO_0', 'CHANNEL_1'.\n"
+    "5. Do not invent synonyms — if the spec uses 'RX', use 'RX'; if it uses "
+    "'RECEIVE', use 'RECEIVE'; do not mix both in the same extraction.\n"
+)
+
 
 async def _embed_texts(texts: list[str]) -> np.ndarray:
     model = get_embedding_model()
@@ -50,9 +68,6 @@ class LightRAGIngestService:
         )
 
     async def ingest_project(self, project_id: str, user_id: str) -> dict[str, Any]:
-        from lightrag import LightRAG
-        from lightrag.utils import EmbeddingFunc
-
         working_dir = os.path.abspath(config_provider.get_lightrag_working_dir())
         workspace = workspace_for_user_project(user_id, project_id)
         embedding_dim = config_provider.get_lightrag_embedding_dim()
@@ -94,6 +109,11 @@ class LightRAGIngestService:
 
         clear_lightrag_workspace(working_dir, workspace)
 
+        from lightrag import LightRAG
+        from lightrag.utils import EmbeddingFunc, setup_logger as lightrag_setup_logger
+
+        lightrag_setup_logger("lightrag", level="DEBUG", enable_file_logging=False)
+
         rag = LightRAG(
             working_dir=working_dir,
             workspace=workspace,
@@ -126,3 +146,72 @@ class LightRAGIngestService:
             "entities": n_entities,
             "relationships": n_rels,
         }
+
+    async def insert_texts(
+        self, project_id: str, user_id: str, texts: list[str], file_paths: list[str] | None = None, prompt: str | None = None
+    ) -> dict[str, Any]:
+        """Insert raw text documents into the LightRAG workspace for *project_id*.
+
+        Uses the same LLM + embedding setup as the query service so that
+        LightRAG can extract entities and relationships from the raw text.
+        A real LLM is required — ``ainsert`` calls the LLM per chunk to build
+        the knowledge graph.
+
+        Args:
+            project_id: Potpie project UUID.
+            user_id: User ID for the LightRAG workspace.
+            texts: List of document text strings to insert.
+            prompt: Additional user prompt for LightRAG entity extraction.
+
+        Returns:
+            ``{"inserted": int, "workspace": str}``
+        """
+        from lightrag import LightRAG
+        from lightrag.utils import EmbeddingFunc, setup_logger as lightrag_setup_logger
+        from app.modules.parsing.lightrag_sync.lightrag_query_service import _make_llm_func
+
+        lightrag_setup_logger("lightrag", level="DEBUG", enable_file_logging=False)
+
+        working_dir = os.path.abspath(config_provider.get_lightrag_working_dir())
+        workspace = workspace_for_user_project(user_id, project_id)
+        embedding_dim = config_provider.get_lightrag_embedding_dim()
+        model_name = config_provider.get_lightrag_embedding_model()
+        llm_model_name = config_provider.get_lightrag_query_model()
+
+        async def embedding_func(batch: list[str]) -> np.ndarray:
+            return await _embed_texts(batch)
+
+        # Build the extraction-specific LLM function:
+        #   • temperature=0.0  → deterministic entity names across similar specs
+        #   • canonical naming guidance injected via system prompt (thread-safe;
+        #     avoids mutating the global lightrag.prompt.PROMPTS dict)
+        #   • optional user prompt also injected via system prompt
+        extra_guidance_parts = [_CANONICAL_NAMING_GUIDANCE]
+        if prompt:
+            extra_guidance_parts.append(f"Additional extraction guidance:\n{prompt}")
+        extract_llm_func = _make_llm_func(
+            temperature=0.0,
+            extra_system_prompt="\n\n".join(extra_guidance_parts),
+        )
+
+        rag = LightRAG(
+            working_dir=working_dir,
+            workspace=workspace,
+            llm_model_func=extract_llm_func,
+            embedding_func=EmbeddingFunc(
+                embedding_dim=embedding_dim,
+                func=embedding_func,
+                max_token_size=8192,
+                model_name=model_name,
+            ),
+            llm_model_name=llm_model_name,
+            enable_llm_cache=False,
+        )
+
+        await rag.initialize_storages()
+        await rag.ainsert(texts, file_paths=file_paths)
+        await rag.finalize_storages()
+        logger.info(
+            f"LightRAG spec insert completed for project {project_id} workspace {workspace}: docs={len(texts)}"
+        )
+        return {"inserted": len(texts), "workspace": workspace}
