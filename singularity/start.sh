@@ -44,8 +44,10 @@ if ! command -v nvm &>/dev/null; then
     echo "         or ensure node/npm are on PATH and install scip-python manually."
 else
     echo "[prereq] Installing/updating Node.js via nvm ..."
-    nvm install node
-    nvm use node
+    # Pin to LTS instead of 'node' (latest) — lerna v6 is not tested against
+    # Node.js v22+ and fails bootstrap on Node.js v26.
+    nvm install --lts
+    nvm use --lts
     echo "[prereq] node active: $(node --version), npm: $(npm --version)"
 fi
 
