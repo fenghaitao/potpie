@@ -180,6 +180,8 @@ class NLCypherQueryTool:
         """Run *cypher* synchronously and return rows as plain dicts."""
         # Enforce strict read-only Cypher before hitting the database.
         self._ensure_read_only_cypher(cypher)
+        # Strip trailing semicolons — Neo4j bolt protocol doesn't accept them.
+        cypher = cypher.rstrip().rstrip(";")
         with self._driver.session(default_access_mode=READ_ACCESS) as session:
             result = session.run(cypher, project_id=project_id)
             return [dict(record) for record in result]

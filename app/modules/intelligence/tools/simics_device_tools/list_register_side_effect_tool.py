@@ -138,8 +138,8 @@ class ListRegisterSideEffectTool:
         # Ensure the bank/register structure is populated first.
         if not storage.structure_is_populated():
             logger.info(
-                "ListRegisterSideEffectTool: structure missing — "
-                "populating for device='%s'", device_name,
+                "ListRegisterSideEffectTool: structure missing — populating for device='{}'",
+                device_name,
             )
             await analyser._ensure_structure(storage, project_id, device_name)
             storage.reload()
@@ -150,8 +150,9 @@ class ListRegisterSideEffectTool:
 
         if non_terminal > 0:
             logger.info(
-                "ListRegisterSideEffectTool: %d register(s) not yet analysed for "
-                "device='%s' — running analyser …", non_terminal, device_name,
+                "ListRegisterSideEffectTool: {} register(s) not yet analysed for device='{}' — running analyser …",
+                non_terminal,
+                device_name,
             )
             await analyser.arun(
                 project_id=project_id,

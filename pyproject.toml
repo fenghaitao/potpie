@@ -94,6 +94,7 @@ dependencies = [
 
 [project.scripts]
 potpie-cli = "potpie_cli:cli"
+potpie-mcp = "potpie_mcp:cli"
 
 [tool.uv.sources]
 tree-sitter-dml = { git = "https://github.com/wangli-ustc/tree-sitter-dml.git"}
@@ -134,7 +135,7 @@ dev = [
 include = ["potpie*", "app*"]
 
 [tool.setuptools]
-py-modules = ["potpie_cli"]
+py-modules = ["potpie_cli", "potpie_mcp"]
 
 [tool.bandit]
 exclude_dirs = ["tests", "app/alembic"]

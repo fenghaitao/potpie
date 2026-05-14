@@ -128,6 +128,12 @@ from app.modules.intelligence.tools.simics_device_tools.get_register_side_effect
 from app.modules.intelligence.tools.simics_device_tools.get_capability_keywords_tool import (
     get_capability_keywords_tool,
 )
+from app.modules.intelligence.tools.simics_device_tools.analyze_capability_tool import (
+    get_analyze_capability_tool,
+)
+from app.modules.intelligence.tools.simics_device_tools.list_capability_tool import (
+    get_list_capability_tool,
+)
 
 
 logger = setup_logger(__name__)
@@ -323,6 +329,12 @@ class ToolService:
             self.db, self.user_id
         )
         tools["get_capability_keywords"] = get_capability_keywords_tool(
+            self.db, self.user_id
+        )
+        tools["analyze_capability"] = get_analyze_capability_tool(
+            self.db, self.user_id
+        )
+        tools["list_capability"] = get_list_capability_tool(
             self.db, self.user_id
         )
 
