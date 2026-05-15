@@ -1,12 +1,7 @@
 name: Unit Tests
 
 on:
-  push:
-    branches:
-      - main
-  pull_request:
-    branches:
-      - main
+  workflow_dispatch:  # disabled: self-hosted runners are not available
 
 # Cancel any in-progress run for the same PR (or branch on push).
 # Pushes to main are grouped by their own unique SHA so they are never cancelled.

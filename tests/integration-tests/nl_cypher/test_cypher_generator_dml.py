@@ -32,7 +32,7 @@ import pytest
 from dotenv import load_dotenv
 
 # Load .env so DB / LLM credentials are available
-load_dotenv(Path(__file__).parents[2] / ".env", override=False)
+load_dotenv(Path(__file__).parents[3] / ".env", override=False)
 
 # ---------------------------------------------------------------------------
 # DB session
@@ -72,6 +72,7 @@ def _has_contains_edge(cypher: str) -> bool:
 class TestCypherGeneratorDML:
 
     @pytest.mark.asyncio
+    @pytest.mark.integration
     async def test_count_registers(self):
         """generate() for a register-count question must return Cypher that
         references REGISTER nodes and is structurally valid."""
@@ -94,6 +95,7 @@ class TestCypherGeneratorDML:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.integration
     async def test_list_banks_in_device(self):
         """generate() for a 'list banks in device' question must return Cypher
         that references a DEVICE node, a [:CONTAINS] edge, and BANK nodes."""
