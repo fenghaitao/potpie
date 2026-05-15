@@ -399,7 +399,58 @@ def main():
             "here; subsequent runs load the cached .txt directly without re-parsing."
         ),
     )
+    parser.add_argument(
+        "--skip-metrics", nargs="+", default=[], metavar="METRIC",
+        help=(
+            "One or more metric names to skip (e.g. AgentBehaviorCompliance). "
+            "Skipped metrics are excluded from scoring and the report. "
+            "Valid names: AnswerRelevancy, Faithfulness, ContextualRelevancy, "
+            "ContextualPrecision, ContextualRecall, AgentBehaviorCompliance."
+        ),
+    )
+    parser.add_argument(
+        "--max-cases", type=int, default=None, metavar="N",
+        help=(
+            "Limit evaluation to the first N cases from the dataset. "
+            "Useful for fast smoke-tests (e.g. --max-cases 1). "
+            "When omitted all cases are evaluated."
+        ),
+    )
     args = parser.parse_args()
+
+    valid_metric_names = [
+        "AnswerRelevancy",
+        "Faithfulness",
+        "ContextualRelevancy",
+        "ContextualPrecision",
+        "ContextualRecall",
+        "AgentBehaviorCompliance",
+    ]
+    valid_metric_name_set = set(valid_metric_names)
+    if args.skip_metrics:
+        normalized_skip_metrics = []
+        seen_skip_metrics = set()
+        unknown_skip_metrics = []
+        for metric_name in args.skip_metrics:
+            if metric_name not in valid_metric_name_set:
+                unknown_skip_metrics.append(metric_name)
+                continue
+            if metric_name in seen_skip_metrics:
+                continue
+            seen_skip_metrics.add(metric_name)
+            normalized_skip_metrics.append(metric_name)
+
+        if unknown_skip_metrics:
+            print(
+                "[FAIL] Unknown metric name(s) for --skip-metrics: "
+                f"{', '.join(unknown_skip_metrics)}. "
+                f"Valid names: {', '.join(valid_metric_names)}"
+            )
+            sys.exit(1)
+
+        args.skip_metrics = normalized_skip_metrics
+        if args.skip_metrics:
+            print(f"[INFO] Skipping metrics: {', '.join(args.skip_metrics)}")
 
     # Default session-logs-dir: same folder as the source JSONL traces so that
     # converted .txt files sit alongside their origin .jsonl files.
@@ -452,6 +503,16 @@ def main():
     if not questions:
         print("[FAIL] No valid questions found")
         sys.exit(1)
+
+    if args.max_cases is not None:
+        if args.max_cases < 1:
+            print(f"[FAIL] --max-cases must be a positive integer (got {args.max_cases})")
+            sys.exit(1)
+        questions = questions[:args.max_cases]
+        if not questions:
+            print("[FAIL] No questions remain after applying --max-cases")
+            sys.exit(1)
+        print(f"[INFO] Fast mode: capped to {len(questions)} case(s) (--max-cases {args.max_cases})")
 
     print(f"\n[INFO] Collecting answers from '{args.agent_id}' (project={args.project_id})...")
     cases = asyncio.run(collect_answers(questions, args.project_id, args.agent_id, args.user_id))
@@ -506,6 +567,15 @@ def main():
     else:
         print("[INFO] No session logs found — AgentBehaviorCompliance will be skipped")
 
+    # If AgentBehaviorCompliance is explicitly skipped, strip session logs so
+    # QnAEvaluator never runs it regardless of what was loaded above.
+    if "AgentBehaviorCompliance" in args.skip_metrics:
+        for c in valid_cases:
+            c.pop("session_log", None)
+            c.pop("session_log_path", None)
+        n_with_log = 0
+        print("[INFO] AgentBehaviorCompliance skipped (--skip-metrics)")
+
     # ── Step 2: resolve agent instructions for AgentBehaviorCompliance ───────
     # Priority order:
     #   1. [SYSTEM INSTRUCTIONS] block in the session log — the actual system
@@ -537,8 +607,9 @@ def main():
         print(f"[WARN] No agent instructions found for '{args.agent_id}' — AgentBehaviorCompliance will be skipped")
 
     n_metrics = 6 if n_with_log else 5
+    n_metrics -= len([m for m in args.skip_metrics if m != "AgentBehaviorCompliance"])  # already handled above
     print(f"\n[INFO] Scoring {len(valid_cases)} cases with QnAEvaluator ({n_metrics} metrics)...")
-    evaluator = QnAEvaluator(model=args.model)
+    evaluator = QnAEvaluator(model=args.model, skip_metrics=set(args.skip_metrics))
     results = evaluator.evaluate_cases(valid_cases)
 
     model_name = args.model or os.environ.get("LITELLM_MODEL_NAME") or os.environ.get("CHAT_MODEL", "default")

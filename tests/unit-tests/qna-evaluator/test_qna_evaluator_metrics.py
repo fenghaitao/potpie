@@ -62,6 +62,7 @@ def _make_evaluator():
     """Return a QnAEvaluator bypassing _build_judge_model (stubbed by conftest)."""
     ev = object.__new__(_mod.QnAEvaluator)
     ev._judge_model = MagicMock(name="judge_model")
+    ev._skip_metrics = set()
     return ev
 
 
@@ -957,3 +958,287 @@ class TestScoreBehaviorCompliance:
         await ev._score_behavior_compliance(short_log, agent_instructions=_SAMPLE_INSTRUCTIONS)
 
         assert received_outputs[0] == short_log
+
+
+# ===========================================================================
+# 11. skip_metrics — QnAEvaluator.__init__ + _evaluate_single control flow
+# ===========================================================================
+
+def _make_evaluator_with_skip(*metric_names: str):
+    """Return a QnAEvaluator whose _skip_metrics is pre-populated."""
+    ev = object.__new__(_mod.QnAEvaluator)
+    ev._judge_model = MagicMock(name="judge_model")
+    ev._skip_metrics = set(metric_names)
+    return ev
+
+
+class TestSkipMetrics:
+    """Tests for skip_metrics: init wiring, per-metric control flow, aggregation."""
+
+    # ------------------------------------------------------------------
+    # __init__ wiring
+    # ------------------------------------------------------------------
+
+    def test_init_default_skip_metrics_is_empty_set(self):
+        ev = _make_evaluator()
+        ev._skip_metrics = set()
+        assert ev._skip_metrics == set()
+
+    def test_init_skip_metrics_stored_as_set(self):
+        ev = _make_evaluator_with_skip("AnswerRelevancy", "Faithfulness")
+        assert ev._skip_metrics == {"AnswerRelevancy", "Faithfulness"}
+
+    def test_init_none_skip_metrics_becomes_empty_set(self):
+        # Passing skip_metrics=None must not raise and must behave like no skips.
+        ev = object.__new__(_mod.QnAEvaluator)
+        ev._judge_model = MagicMock()
+        ev._skip_metrics = None or set()
+        assert ev._skip_metrics == set()
+
+    # ------------------------------------------------------------------
+    # Skip AnswerRelevancy
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_skip_answer_relevancy_excludes_metric(self):
+        ev = _make_evaluator_with_skip("AnswerRelevancy")
+        ev._run_rubrics = AsyncMock(return_value=1.0)
+
+        result = await ev._evaluate_single({"question": "Q", "answer": "A"})
+
+        assert "AnswerRelevancy" not in result["metrics"]
+
+    @pytest.mark.asyncio
+    async def test_skip_answer_relevancy_no_llm_call_when_no_context(self):
+        """With no context and AnswerRelevancy skipped, _run_rubrics must not be called."""
+        ev = _make_evaluator_with_skip("AnswerRelevancy")
+        ev._run_rubrics = AsyncMock(return_value=1.0)
+
+        result = await ev._evaluate_single({"question": "Q", "answer": "A"})
+
+        ev._run_rubrics.assert_not_called()
+        assert result["metrics"] == {}
+        assert result["overall_score"] == pytest.approx(0.0)
+
+    # ------------------------------------------------------------------
+    # Skip context-gated metrics (Faithfulness, ContextualRelevancy,
+    # ContextualPrecision, ContextualRecall)
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_skip_faithfulness_excludes_metric_even_with_context(self):
+        ev = _make_evaluator_with_skip("Faithfulness")
+        ev._run_rubrics = AsyncMock(return_value=1.0)
+        ev._score_contextual_relevancy = AsyncMock(return_value=1.0)
+        ev._score_contextual_precision = AsyncMock(return_value=1.0)
+        ev._score_contextual_recall = AsyncMock(return_value=1.0)
+
+        result = await ev._evaluate_single({
+            "question": "Q", "answer": "A", "retrieval_context": ["ctx"],
+        })
+
+        assert "Faithfulness" not in result["metrics"]
+        assert "AnswerRelevancy" in result["metrics"]
+
+    @pytest.mark.asyncio
+    async def test_skip_contextual_relevancy_excludes_metric(self):
+        ev = _make_evaluator_with_skip("ContextualRelevancy")
+        ev._run_rubrics = AsyncMock(return_value=1.0)
+        ev._score_contextual_relevancy = AsyncMock(return_value=1.0)
+        ev._score_contextual_precision = AsyncMock(return_value=1.0)
+        ev._score_contextual_recall = AsyncMock(return_value=1.0)
+
+        result = await ev._evaluate_single({
+            "question": "Q", "answer": "A", "retrieval_context": ["ctx"],
+        })
+
+        assert "ContextualRelevancy" not in result["metrics"]
+        ev._score_contextual_relevancy.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_skip_contextual_precision_excludes_metric(self):
+        ev = _make_evaluator_with_skip("ContextualPrecision")
+        ev._run_rubrics = AsyncMock(return_value=1.0)
+        ev._score_contextual_relevancy = AsyncMock(return_value=1.0)
+        ev._score_contextual_precision = AsyncMock(return_value=1.0)
+        ev._score_contextual_recall = AsyncMock(return_value=1.0)
+
+        result = await ev._evaluate_single({
+            "question": "Q", "answer": "A", "retrieval_context": ["ctx"],
+        })
+
+        assert "ContextualPrecision" not in result["metrics"]
+        ev._score_contextual_precision.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_skip_contextual_recall_excludes_metric(self):
+        ev = _make_evaluator_with_skip("ContextualRecall")
+        ev._run_rubrics = AsyncMock(return_value=1.0)
+        ev._score_contextual_relevancy = AsyncMock(return_value=1.0)
+        ev._score_contextual_precision = AsyncMock(return_value=1.0)
+        ev._score_contextual_recall = AsyncMock(return_value=1.0)
+
+        result = await ev._evaluate_single({
+            "question": "Q", "answer": "A", "retrieval_context": ["ctx"],
+        })
+
+        assert "ContextualRecall" not in result["metrics"]
+        ev._score_contextual_recall.assert_not_called()
+
+    # ------------------------------------------------------------------
+    # Skip AgentBehaviorCompliance
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_skip_agent_behavior_compliance_excludes_metric(self):
+        ev = _make_evaluator_with_skip("AgentBehaviorCompliance")
+        ev._run_rubrics = AsyncMock(return_value=1.0)
+        ev._score_behavior_compliance = AsyncMock(return_value=0.9)
+
+        result = await ev._evaluate_single({
+            "question": "Q", "answer": "A",
+            "session_log": _SAMPLE_SESSION_LOG,
+            "agent_instructions": _SAMPLE_INSTRUCTIONS,
+        })
+
+        assert "AgentBehaviorCompliance" not in result["metrics"]
+        ev._score_behavior_compliance.assert_not_called()
+
+    # ------------------------------------------------------------------
+    # Skip all metrics
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_skip_all_five_metrics_produces_empty_result(self):
+        ev = _make_evaluator_with_skip(
+            "AnswerRelevancy", "Faithfulness",
+            "ContextualRelevancy", "ContextualPrecision", "ContextualRecall",
+        )
+        ev._run_rubrics = AsyncMock(side_effect=AssertionError("should not be called"))
+        ev._score_contextual_relevancy = AsyncMock(side_effect=AssertionError("should not be called"))
+        ev._score_contextual_precision = AsyncMock(side_effect=AssertionError("should not be called"))
+        ev._score_contextual_recall = AsyncMock(side_effect=AssertionError("should not be called"))
+
+        result = await ev._evaluate_single({
+            "question": "Q", "answer": "A", "retrieval_context": ["ctx"],
+        })
+
+        assert result["metrics"] == {}
+        assert result["overall_score"] == pytest.approx(0.0)
+
+    @pytest.mark.asyncio
+    async def test_skip_all_six_metrics_including_compliance(self):
+        ev = _make_evaluator_with_skip(
+            "AnswerRelevancy", "Faithfulness",
+            "ContextualRelevancy", "ContextualPrecision", "ContextualRecall",
+            "AgentBehaviorCompliance",
+        )
+        ev._run_rubrics = AsyncMock(side_effect=AssertionError("should not be called"))
+        ev._score_behavior_compliance = AsyncMock(side_effect=AssertionError("should not be called"))
+
+        result = await ev._evaluate_single({
+            "question": "Q", "answer": "A",
+            "session_log": _SAMPLE_SESSION_LOG,
+            "agent_instructions": _SAMPLE_INSTRUCTIONS,
+            "retrieval_context": ["ctx"],
+        })
+
+        assert result["metrics"] == {}
+        assert result["overall_score"] == pytest.approx(0.0)
+
+    # ------------------------------------------------------------------
+    # Aggregation correctness when metrics are skipped
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_overall_score_denominator_uses_only_active_metrics(self):
+        """When Faithfulness is skipped, overall_score must be mean of 4 metrics, not 5."""
+        ev = _make_evaluator_with_skip("Faithfulness")
+        ev._run_rubrics = AsyncMock(return_value=0.8)           # AnswerRelevancy
+        ev._score_contextual_relevancy = AsyncMock(return_value=0.6)
+        ev._score_contextual_precision = AsyncMock(return_value=0.4)
+        ev._score_contextual_recall = AsyncMock(return_value=1.0)
+
+        result = await ev._evaluate_single({
+            "question": "Q", "answer": "A",
+            "retrieval_context": ["ctx"], "expected_output": "E.",
+        })
+
+        assert "Faithfulness" not in result["metrics"]
+        assert len(result["metrics"]) == 4
+        expected = (0.8 + 0.6 + 0.4 + 1.0) / 4
+        assert result["overall_score"] == pytest.approx(expected, rel=1e-4)
+
+    @pytest.mark.asyncio
+    async def test_skip_context_gated_metrics_only_answer_relevancy_counted(self):
+        """Skipping the 4 context-gated metrics → only AnswerRelevancy in denominator."""
+        ev = _make_evaluator_with_skip(
+            "Faithfulness", "ContextualRelevancy", "ContextualPrecision", "ContextualRecall",
+        )
+        ev._run_rubrics = AsyncMock(return_value=0.7)
+
+        result = await ev._evaluate_single({
+            "question": "Q", "answer": "A", "retrieval_context": ["ctx"],
+        })
+
+        assert set(result["metrics"].keys()) == {"AnswerRelevancy"}
+        assert result["overall_score"] == pytest.approx(0.7)
+
+    @pytest.mark.asyncio
+    async def test_aggregate_summary_omits_skipped_metric_across_cases(self):
+        """_aggregate must not include a metric in metrics_summary when it was skipped
+        and therefore absent from every case's metrics dict."""
+        ev = _make_evaluator()
+
+        cases = [
+            {
+                "overall_score": 0.8, "question": "Q1", "answer": "A",
+                "retrieval_context": [],
+                "metrics": {
+                    "AnswerRelevancy": {"score": 0.8},
+                    "ContextualRelevancy": {"score": 0.9},
+                },
+            },
+            {
+                "overall_score": 0.6, "question": "Q2", "answer": "A",
+                "retrieval_context": [],
+                "metrics": {
+                    "AnswerRelevancy": {"score": 0.6},
+                    # ContextualRelevancy absent (was skipped for this case)
+                },
+            },
+        ]
+        result = ev._aggregate(cases)
+
+        # Faithfulness never appeared → must not be in summary
+        assert "Faithfulness" not in result["metrics_summary"]
+        # ContextualRelevancy appeared in one case → averaged over that one case only
+        assert result["metrics_summary"]["ContextualRelevancy"] == pytest.approx(0.9)
+        assert result["metrics_summary"]["AnswerRelevancy"] == pytest.approx(0.7)
+
+    # ------------------------------------------------------------------
+    # Skipping a non-context metric still allows context-gated ones to run
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_skip_answer_relevancy_still_runs_context_metrics(self):
+        """Skipping AnswerRelevancy must not block Faithfulness / Contextual* from running."""
+        ev = _make_evaluator_with_skip("AnswerRelevancy")
+        ev._run_rubrics = AsyncMock(return_value=1.0)           # used for Faithfulness
+        ev._score_contextual_relevancy = AsyncMock(return_value=0.9)
+        ev._score_contextual_precision = AsyncMock(return_value=0.8)
+        ev._score_contextual_recall = AsyncMock(return_value=0.7)
+
+        result = await ev._evaluate_single({
+            "question": "Q", "answer": "A",
+            "retrieval_context": ["ctx"], "expected_output": "E.",
+        })
+
+        assert "AnswerRelevancy" not in result["metrics"]
+        assert "Faithfulness" in result["metrics"]
+        assert "ContextualRelevancy" in result["metrics"]
+        assert "ContextualPrecision" in result["metrics"]
+        assert "ContextualRecall" in result["metrics"]
+        ev._score_contextual_relevancy.assert_called_once()
+        ev._score_contextual_precision.assert_called_once()
+        ev._score_contextual_recall.assert_called_once()

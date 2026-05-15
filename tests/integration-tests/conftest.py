@@ -14,6 +14,21 @@ from pathlib import Path
 import pytest
 
 
+def pytest_addoption(parser):
+    parser.addoption(
+        "--fast",
+        action="store_true",
+        default=False,
+        help="Fast mode: evaluate only the first QnA case instead of the full dataset.",
+    )
+
+
+@pytest.fixture(scope="session")
+def fast_mode(request) -> bool:
+    """True when --fast is passed on the pytest command line."""
+    return request.config.getoption("--fast")
+
+
 @pytest.fixture(scope="session", autouse=True)
 def setup_test_database():
     """No-op override: integration tests drive the backend via CLI, not directly."""

@@ -760,8 +760,9 @@ class QnAEvaluator:
                                (uses expected_output/golden_answer or falls back to answer)
     """
 
-    def __init__(self, model: Optional[str] = None):
+    def __init__(self, model: Optional[str] = None, skip_metrics: Optional[set] = None):
         self._judge_model = _build_judge_model(model)
+        self._skip_metrics: set = skip_metrics or set()
 
     def evaluate_cases(self, cases: List[Dict]) -> Dict:
         return asyncio.run(self._evaluate_cases_async(cases))
@@ -769,8 +770,16 @@ class QnAEvaluator:
     async def _evaluate_cases_async(self, cases: List[Dict]) -> Dict:
         all_results = []
         for i, case in enumerate(cases):
-            print(f"\n[{i+1}/{len(cases)}] Evaluating: {case['question'][:80]}...")
-            result = await self._evaluate_single(case)
+            print(f"\n[{i+1}/{len(cases)}] Evaluating: {case['question'][:80]}...", flush=True)
+            try:
+                result = await self._evaluate_single(case)
+            except KeyboardInterrupt:
+                raise  # honour Ctrl-C
+            except BaseException as exc:  # catch SystemExit and all other errors
+                import traceback as _tb
+                print(f"\n[ERROR] Q{i+1} evaluation raised {type(exc).__name__}: {exc}", flush=True)
+                _tb.print_exc()
+                result = {"overall_score": 0.0, "metrics": {}, "retrieval_context": []}
             result["question"] = case["question"]
             result["answer"] = case["answer"]
             # _evaluate_single already normalised the context and stored it in
@@ -807,20 +816,21 @@ class QnAEvaluator:
         metric_results: Dict[str, Dict] = {}
 
         # --- AnswerRelevancy ---
-        rel_score = await self._run_rubrics(
-            inputs=_RelevancyInput(question=question, answer=answer),
-            task_output=answer,
-            rubrics=_RELEVANCY_RUBRICS,
-        )
-        metric_results["AnswerRelevancy"] = {
-            "score": rel_score,
-            "reason": f"Average of {len(_RELEVANCY_RUBRICS)} relevancy rubrics",
-            "success": rel_score >= 0.5,
-            "threshold": 0.5,
-        }
+        if "AnswerRelevancy" not in self._skip_metrics:
+            rel_score = await self._run_rubrics(
+                inputs=_RelevancyInput(question=question, answer=answer),
+                task_output=answer,
+                rubrics=_RELEVANCY_RUBRICS,
+            )
+            metric_results["AnswerRelevancy"] = {
+                "score": rel_score,
+                "reason": f"Average of {len(_RELEVANCY_RUBRICS)} relevancy rubrics",
+                "success": rel_score >= 0.5,
+                "threshold": 0.5,
+            }
 
         # --- Faithfulness (only when context is available) ---
-        if retrieval_context:
+        if retrieval_context and "Faithfulness" not in self._skip_metrics:
             joined = "\n\n---\n\n".join(retrieval_context[:10])  # cap to avoid token bloat
             faith_score = await self._run_rubrics(
                 inputs=_FaithfulnessInput(question=question, answer=answer, context=joined),
@@ -835,7 +845,7 @@ class QnAEvaluator:
             }
 
         # --- ContextualRelevancy (one Case per context chunk) ---
-        if retrieval_context:
+        if retrieval_context and "ContextualRelevancy" not in self._skip_metrics:
             try:
                 cr_score = await self._score_contextual_relevancy(question, retrieval_context)
             except Exception as exc:  # noqa: BLE001
@@ -849,7 +859,7 @@ class QnAEvaluator:
             }
 
         # --- ContextualPrecision (one Case per context node, then MAP) ---
-        if retrieval_context:
+        if retrieval_context and "ContextualPrecision" not in self._skip_metrics:
             try:
                 cp_score = await self._score_contextual_precision(
                     question, expected_output, retrieval_context
@@ -868,7 +878,7 @@ class QnAEvaluator:
             }
 
         # --- ContextualRecall (one Case per expected-output sentence) ---
-        if retrieval_context:
+        if retrieval_context and "ContextualRecall" not in self._skip_metrics:
             try:
                 rec_score = await self._score_contextual_recall(
                     expected_output, retrieval_context
@@ -889,17 +899,20 @@ class QnAEvaluator:
         # --- AgentBehaviorCompliance (session log vs. QnA workflow prompt) ---
         agent_instructions = case.get("agent_instructions") or None
         session_log_path: Optional[str] = case.get("session_log_path") or None
-        if session_log and not agent_instructions:
-            print("    [WARN] AgentBehaviorCompliance skipped — no agent_instructions provided")
-        if session_log and agent_instructions:
+        if "AgentBehaviorCompliance" not in self._skip_metrics:
+            if session_log and not agent_instructions:
+                print("    [WARN] AgentBehaviorCompliance skipped — no agent_instructions provided")
+        if "AgentBehaviorCompliance" not in self._skip_metrics and session_log and agent_instructions:
             try:
                 bc_score = await self._score_behavior_compliance(
                     session_log,
                     agent_instructions=agent_instructions,
                     session_log_path=session_log_path,
                 )
-            except Exception as exc:  # noqa: BLE001
-                print(f"    [WARN] AgentBehaviorCompliance failed: {exc}")
+            except KeyboardInterrupt:
+                raise  # honour Ctrl-C
+            except BaseException as exc:  # noqa: BLE001 — catch SystemExit too
+                print(f"    [WARN] AgentBehaviorCompliance failed: {type(exc).__name__}: {exc}", flush=True)
                 bc_score = 0.0
             metric_results["AgentBehaviorCompliance"] = {
                 "score": bc_score,
@@ -1231,12 +1244,18 @@ class QnAEvaluator:
                 "Return your verdict as a JSON object with reason, passed, and score fields."
             )
             try:
-                result = await judge_agent.run(user_prompt)
+                from pydantic_ai.usage import UsageLimits
+                result = await judge_agent.run(
+                    user_prompt,
+                    usage_limits=UsageLimits(request_limit=4),
+                )
                 grade = result.output
                 score = float(grade.score) if grade.passed else 0.0
                 _dlog(f"[COMPLIANCE RUBRIC {i}] passed={grade.passed} score={score:.2f} reason={grade.reason[:200]}")
-            except Exception as exc:
-                print(f"    [WARN] Compliance rubric {i} failed: {exc}")
+            except KeyboardInterrupt:
+                raise  # honour Ctrl-C
+            except BaseException as exc:  # catch SystemExit, and all other errors
+                print(f"    [WARN] Compliance rubric {i} failed: {type(exc).__name__}: {exc}", flush=True)
                 score = 0.0
             scores.append(score)
 

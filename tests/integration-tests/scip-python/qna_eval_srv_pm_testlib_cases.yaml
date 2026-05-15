@@ -1,0 +1,250 @@
+cases:
+  - question: "What is the high-level purpose of srv-pm-testlib and how does it relate to srv-pmss-tests?"
+    expected_output: >
+      srv-pm-testlib is a platform-agnostic Python library that provides the core
+      infrastructure of the PMSS (Power Management Sub-System) test framework on
+      Simics. It supplies base testbench classes, reusable test flow abstractions,
+      device/component wrappers, sideband messaging utilities, a checker/tracker
+      validation framework, protocol APIs (B2P, PECI, TPMI, HPM), and helpers
+      (logging, bit manipulation, simulation control).
+      It is paired with srv-pmss-tests, which contains the platform-specific
+      testbenches (e.g. DmrPmssWrapper, PmrPmssWrapper, CorPmssWrapper),
+      topology data, and concrete test cases. The split provides separation of
+      concerns: srv-pm-testlib defines how to test (mechanisms, abstractions),
+      while srv-pmss-tests defines what to test (platform-specific content).
+      This allows the same PMTestFlow to run on multiple platforms/generations
+      without modification.
+
+  - question: "What is the lifecycle of a test run driven by BasePMTestbench?"
+    expected_output: >
+      The lifecycle is defined in base.py (BasePMTestbench._run_action and
+      _process_test):
+      1. __init__() - process input configs into self.cfg and self.param,
+         create self.const, set up the logger and topology integrators, and
+         optionally start a debugpy listener (DEBUGPY_PORT).
+      2. setup() - discover an existing top object in conf (via _top) or
+         call create_machine() to launch the Simics script/target, then assign
+         self.vp to the discovered top wrapper and start optional code coverage.
+      3. post_setup() - test-specific hook for registering checkers, trackers,
+         and other test-time objects.
+      4. action() (or flow.action()) executed inside sloop.run_until_complete
+         together with checkers and trackers in a sloop.TaskGroup.
+      5. tear_down() - cleanup, stop coverage, end PlantUML generation if
+         enabled, and call the flow's tear_down().
+      run() runs the testbench's own action(); run_flow(flow_cls) instantiates
+      a PMTestFlow subclass and runs the flow's action() instead.
+
+  - question: "What is the difference between BasePMTestbench and TargetTestbench?"
+    expected_output: >
+      BasePMTestbench is the abstract base class. Concrete subclasses must
+      override start_script() (or create_machine()) and debug_information()
+      and may override setup(), post_setup(), action(), and tear_down().
+      TargetTestbench (in base.py) is a thin convenience subclass that
+      receives a Simics target name in its constructor and overrides
+      create_machine() to call simics.SIM_load_target(self.target, ...),
+      forwarding any non-NotSet config attribute as a target argument.
+      TargetTestbench is the typical entry point for tests that drive a
+      preconfigured Simics target rather than a hand-written start script.
+
+  - question: "How does _sim_cfgs differ from arbitrary keyword arguments passed to a testbench?"
+    expected_output: >
+      In BasePMTestbench.__init__, _process_input_arguments splits the keyword
+      arguments into two namespaces:
+      self.cfg - contains exactly the keys listed in the class attribute
+      _sim_cfgs. Missing keys default to the sentinel NotSet. These are the
+      parameters forwarded as Simics target/script arguments by
+      TargetTestbench.create_machine().
+      self.param - contains every other keyword argument that was passed.
+      These are test-only parameters not forwarded to the simulator and are
+      accessible inside flows via self.param.<name> or
+      self.tb.get_param(name, default).
+      This distinction lets the same testbench class accept both simulator
+      configuration and test-flow parameters without conflating them.
+
+  - question: "What is a PMTestFlow and what does tb.run_flow(...) do?"
+    expected_output: >
+      PMTestFlow (in base.py) is an abstract base class for reusable test
+      content. A subclass implements an async action() and may override
+      post_setup() and tear_down(). The flow holds a reference to its
+      testbench (self.tb) and exposes shortcuts: vp, cfg, param, logger,
+      target, const, log().
+      tb.run_flow(flow_cls) does:
+      1. Instantiate flow_cls(self) and store it as self._test_flow.
+      2. Run the testbench's normal _run_action(...), but using
+         self._test_flow.action() as the action coroutine.
+      3. Call flow.post_setup() after the testbench's post_setup(), and
+         flow.tear_down() after the testbench's tear_down().
+      This decouples test content from platform setup, enabling the same flow
+      to run on multiple platform testbenches.
+
+  - question: "How do platform-specific testbenches plug into the framework?"
+    expected_output: >
+      A platform testbench subclasses BasePMTestbench (typically via
+      TargetTestbench) and supplies three class attributes:
+      _sim_cfgs - tuple of names that map to Simics target/script arguments.
+      _top - (host_or_hosts, WrapperClass). _discover() looks up each
+      candidate name on the Simics conf namespace and, when found, instantiates
+      the platform wrapper as WrapperClass(None, conf.<host>, tb=self). The
+      result is stored in self.vp.
+      _plat_info - dictionary of platform-specific data (e.g.
+      imh_pmsb_port_ids, socbuilder_path). socbuilder_path, when present,
+      configures IpTopologyIntegrator and DieTopologyIntegrator.
+      The class also typically overrides start_script()/create_machine() and
+      debug_information(). Examples like DmrPmssTestbench live in
+      srv-pmss-tests (outside this library) to keep platform code separated.
+
+  - question: "What is the wrapper hierarchy and what does DeviceWrapper provide?"
+    expected_output: >
+      The wrapper hierarchy (in wrappers/) is:
+      AbstractPlatformWrapper -> AbstractSocketWrapper ->
+      AbstractCoreDieWrapper (CBB/compute dies) and AbstractIoHubWrapper (IMH/IOH dies).
+      DeviceWrapper (in wrappers/core.py) is the base for individual device
+      wrappers and offers:
+      - A parent/obj/tb triple stored at construction.
+      - _banks: maps a uniform attribute name to the underlying Simics bank
+        name. Accessing wrapper.sb.REGISTER0 returns a dev_util.bank_regs
+        object regardless of the underlying bank name.
+      - _sb_banks: list of tuples used to build SBBankRoutingInfo and wrap
+        the bank as sideband-accessible registers via sb_bank_regs.
+      - disable() / is_disabled() to mark a wrapper as not present on a SKU.
+      - get_top() to walk parents up to the platform root.
+
+  - question: "How is sideband (PMSB/IOSF SB) register access modeled?"
+    expected_output: >
+      Sideband register access is implemented in sideband_bank.py:
+      - SBBankRoutingInfo carries the (router, dest, fid, bar, read_op,
+        write_op, sai) needed to build a sideband transaction.
+      - SBBankRegister extends dev_util.BankRegister and adds:
+        write_posted(...) / write_posted_soon(...) to encode and send a
+        register_write_message via sideband.send; and wait_read(...) to encode
+        a non-posted register_read_message and asynchronously await its
+        completion while suppressing duplicate completions.
+      - sb_bank_regs(bank, [SBBankRoutingInfo,...]) produces a register
+        namespace in the same shape as dev_util.bank_regs(...) but with
+        sideband-aware registers.
+      DeviceWrapper.__getattr__ will lazily build sideband banks declared in
+      _sb_banks so test code can do vp.socket0.imh0.punit0.<sb_bank>.<REG>.wait_read().
+      Standard sideband opcodes (MRd, MWr, CRRd, CRWr, Patch_Load, PM_Event)
+      are defined in testcase.py as module constants.
+
+  - question: "How does the checker framework work, and how does it run alongside action()?"
+    expected_output: >
+      The checker framework lives in checker/:
+      - Checker (checker/base.py) is an abstract class. Subclasses override
+        setup_hooks() to register one or more Hook objects via add_hook().
+      - Hook(name, signal, action) pairs a snoop.Snooper with a callback.
+        Hook.action() awaits the snooper, then synchronously calls the action
+        callback. Async actions are explicitly rejected.
+      - Checker.start() opens a sloop.TaskGroup and creates one task per hook,
+        so all hooks run concurrently.
+      Registration and execution:
+      1. A test registers a checker via tb.register_checker(checker_obj) in
+         post_setup(); this calls checker_obj.init(self.vp) which invokes
+         setup_hooks() and stores the checker in tb._checkers.
+      2. During _process_test(), the testbench creates an outer TaskGroup that
+         schedules _run_checkers(), action(), and any registered Tracker.action()
+         coroutines, so checkers and trackers run in parallel with the test action.
+      3. After action() completes, _cleanup_checkers() cancels any checker
+         marked stoppable=True, and tracker tasks are cancelled.
+
+  - question: "What is a Tracker and how is it different from a Checker?"
+    expected_output: >
+      Tracker (in base.py) is a simpler abstract class with only one method,
+      async def action(self), that runs concurrently with the test action.
+      Differences from Checker:
+      - A Tracker is a single coroutine; a Checker is a collection of Hooks
+        built from setup_hooks().
+      - A Checker has lifecycle helpers (init, is_registered, stoppable) and
+        is cancellable from _cleanup_checkers(). Trackers are simply cancelled
+        after the action completes.
+      - Checkers are typically used for assertion-style monitoring (signal +
+        validation callback). Trackers are typically used for ongoing background
+        bookkeeping (e.g. logging activity, sampling state).
+      Trackers are registered via tb.add_tracker(tracker) and stored in
+      tb._trackers.
+
+  - question: "How does the framework integrate with Simics' async event loop (sloop / snoop)?"
+    expected_output: >
+      sloop provides an asyncio-style event loop tied to Simics simulation time.
+      Tests are coroutines launched with sloop.run_until_complete(...) inside
+      _run_action. sloop.TaskGroup is used to run checkers, trackers, and the
+      test action in parallel; sloop.timeout(snoop.Seconds(...)) provides
+      time-bounded awaits.
+      snoop provides reactive Snooper objects that resolve when a Simics event
+      happens: snoop.RegisterValue(reg), snoop.ConsoleString(con, 'Shell>'),
+      snoop.MemoryExecute(mem, addr, size), snoop.Notifier(obj, notifier_type),
+      and snoop.Filter(predicate, snooper).
+      wait_stable(snooper, interval) polls a snooper until a quiet period
+      elapses; wait_for_register(reg, predicate) short-circuits if the predicate
+      already holds, otherwise waits.
+      Interactive mode (INTERACTIVE_MODE env var) defers running the action
+      until the user resumes simulation by hooking Core_Continuation.
+
+  - question: "What are Constants, self.const, and how are they meant to be used?"
+    expected_output: >
+      Constants (in base.py) is a hierarchical, attribute-accessible container:
+      - Accessing an unknown attribute on a non-frozen Constants object lazily
+        creates a nested Constants namespace, so you can write c.A.B[0].C = 42
+        without manually creating each level.
+      - add(hid, val) parses a dotted/bracketed identifier string (e.g.
+        'pkg.cstate[0].limit') and assigns the value, creating intermediate
+        containers as needed. add_from_dict(d) and from_dict(d) are bulk helpers.
+      - freeze() recursively locks the tree so subsequent attribute writes or
+        unknown reads raise AttributeError/IndexError.
+      BasePMTestbench.__init__ creates self.const, calls _setup_constants()
+      (intended to be overridden by subclasses to populate platform-specific
+      constants), and then self.const.freeze(). A flow accesses these via
+      self.const.<...>. This avoids magic numbers scattered through tests and
+      catches typos at runtime since unknown names raise after freezing.
+
+  - question: "How does the framework abstract platform differences in register access?"
+    expected_output: >
+      Three layered mechanisms hide platform differences:
+      1. Bank renaming via DeviceWrapper._banks. Each device wrapper maps a
+         canonical name (e.g. sb) to the actual Simics bank name on this
+         platform (e.g. gpsb vs scu_gpsb0). Tests always use the canonical
+         name, so the same code runs on both platforms.
+      2. Sideband banks via _sb_banks. Identical pattern, but the resulting
+         namespace exposes SBBankRegister objects routed via SBBankRoutingInfo,
+         abstracting the router/port/fid/bar/opcodes.
+      3. Topology integrators. When _plat_info['socbuilder_path'] is set,
+         IpTopologyIntegrator and DieTopologyIntegrator consume socbuilder data
+         so platform wrappers can iterate dies/IPs without hard-coded paths.
+      Together with the abstract base classes, this lets a PMTestFlow reference
+      structures like self.vp.socket0.cbb[0].punit0.sb.<REG> portably.
+
+  - question: "What is the role of the test_interfaces/ subpackage?"
+    expected_output: >
+      test_interfaces/ contains higher-level, behavior-oriented APIs that wrap
+      particular test stimuli or checks. Each module exposes a class named
+      <Feature>TestInterface (e.g. HpmTestInterface, DrcTestInterface,
+      SvidTestInterface, RaplTestInterface, PmaxTestInterface,
+      TpmiTestInterface, ClttTestInterface, PocConfigTestInterface,
+      ImageLoadTestInterface).
+      These classes take a Logger and the relevant Simics conf objects at
+      construction time, and provide methods that implement specific test
+      stimuli or checks ported from the legacy Ruby CTE library (e.g.
+      init_sram_with_junk() triggers the HPM-RESET-CONFIGURE-TC1 stimulus).
+      They operate at a higher abstraction level than raw register or sideband
+      access, so test flows can call self.hpm_iface.init_sram_with_junk()
+      instead of writing the raw per-SRAM loop.
+
+  - question: "What environment variables and global flags influence a test run?"
+    expected_output: >
+      Several environment variables and CLI variables (cli.simenv) gate optional
+      behavior in base.py:
+      - INTERACTIVE_MODE (env, truthy) - the test action does not run immediately;
+        instead the framework hooks the Core_Continuation HAP so the action begins
+        after the user issues continue in the Simics CLI.
+      - DEBUGPY_PORT (env, integer) - starts a debugpy listener and waits for a
+        client to attach before continuing.
+      - TEST_PRE_CLI (env) - a Simics CLI command executed at the start of setup()
+        (e.g. to apply a workaround before machine creation).
+      - cli.simenv.enable_punit_code_coverage - when truthy, setup() calls
+        start_code_coverage(), which iterates queries from debug_information() and
+        uses collect-coverage plus add-symbol-file.
+      - cli.simenv.generate_plantuml - when truthy, start_uml_generate() creates
+        a plantuml-tracker, attaches sideband-tracker rules to all PMSB routers and
+        PM2IP/IP2PM opcodes, producing a sequence diagram of HPM sideband traffic.
+      Additionally, setup() disables no_punit_tsc_stalling and tsc_uc_stall_cycles
+      on objects that expose them to stabilize timing for sensitive tests.

@@ -354,12 +354,12 @@ done
 echo "Neo4j is up"
 
 echo "Starting momentum application..."
-gunicorn --worker-class uvicorn.workers.UvicornWorker --workers 1 --timeout 1800 --bind 0.0.0.0:${API_PORT} --log-level debug app.main:app &
+gunicorn --worker-class uvicorn.workers.UvicornWorker --workers 1 --timeout 1800 --bind 0.0.0.0:${API_PORT} --log-level debug app.main:app >> "${SESSION_DIR}/${POTPIE_USER}.gunicorn.log" 2>&1 &
 GUNICORN_PID=$!
 echo "$GUNICORN_PID" > "${SESSION_DIR}/${POTPIE_USER}.gunicorn.pid"
 
 echo "Starting Celery worker..."
-celery -A app.celery.celery_app worker --loglevel=debug -Q "${CELERY_QUEUE_NAME}_process_repository,${CELERY_QUEUE_NAME}_agent_tasks" -E --concurrency=1 --pool=solo &
+celery -A app.celery.celery_app worker --loglevel=debug -Q "${CELERY_QUEUE_NAME}_process_repository,${CELERY_QUEUE_NAME}_agent_tasks" -E --concurrency=1 --pool=solo >> "${SESSION_DIR}/${POTPIE_USER}.celery.log" 2>&1 &
 CELERY_PID=$!
 echo "$CELERY_PID" > "${SESSION_DIR}/${POTPIE_USER}.celery.pid"
 
