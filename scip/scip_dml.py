@@ -238,18 +238,30 @@ def gen_scip(
     # ── STEP 3: run dfa ───────────────────────────────────────────────────────
     _DFA_TIMEOUT = int(os.getenv("DML_DFA_TIMEOUT", "600"))  # 10 min default
     print(f"Running {dfa} (timeout={_DFA_TIMEOUT}s) ......")
-    subprocess.run(
-        [
-            str(dfa),
-            "--compile-info", str(compile_info_path),
-            "--workspace", str(root_path_obj),
-            "--scip-output", str(scip_out),
-            str(dls),
-            str(device_file),
-        ],
-        check=True,
-        timeout=_DFA_TIMEOUT,
-    )
+    try:
+        result = subprocess.run(
+            [
+                str(dfa),
+                "--compile-info", str(compile_info_path),
+                "--workspace", str(root_path_obj),
+                "--scip-output", str(scip_out),
+                str(dls),
+                str(device_file),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=_DFA_TIMEOUT,
+        )
+        if result.stdout:
+            print(result.stdout)
+        if result.stderr:
+            print(result.stderr, file=sys.stderr)
+        if result.returncode != 0:
+            raise subprocess.CalledProcessError(result.returncode, "dfa")
+    except subprocess.CalledProcessError as e:
+        print(f"Error running dfa (exit code {e.returncode}): {e}", file=sys.stderr)
+    except Exception as e:
+        print(f"Error running dfa: {e}", file=sys.stderr)
 
     print(f"SCIP index: {scip_out}")
     return device_name, str(scip_out)

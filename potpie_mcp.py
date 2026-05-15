@@ -447,7 +447,14 @@ def start(
                 typer.echo(f"Listening on {host}:{port} ({transport}).")
             typer.echo(f"PID file: {_PID_FILE}")
             raise typer.Exit()
-        # Child continues below
+        # Child continues below — detach from parent's stdio so that callers
+        # using subprocess.run(capture_output=True) get EOF when the parent exits.
+        os.setsid()
+        devnull = os.open(os.devnull, os.O_RDWR)
+        os.dup2(devnull, 0)
+        os.dup2(devnull, 1)
+        os.dup2(devnull, 2)
+        os.close(devnull)
 
     try:
         asyncio.run(_run_server(user_id, transport=transport, host=host, port=port))
