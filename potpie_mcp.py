@@ -450,11 +450,14 @@ def start(
         # Child continues below — detach from parent's stdio so that callers
         # using subprocess.run(capture_output=True) get EOF when the parent exits.
         os.setsid()
-        devnull = os.open(os.devnull, os.O_RDWR)
-        os.dup2(devnull, 0)
-        os.dup2(devnull, 1)
-        os.dup2(devnull, 2)
-        os.close(devnull)
+        _log_file = _HERE / ".mcp_server.log"
+        log_fd = os.open(str(_log_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        devnull_r = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(devnull_r, 0)
+        os.dup2(log_fd, 1)
+        os.dup2(log_fd, 2)
+        os.close(devnull_r)
+        os.close(log_fd)
 
     try:
         asyncio.run(_run_server(user_id, transport=transport, host=host, port=port))
