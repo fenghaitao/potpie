@@ -35,10 +35,11 @@ class GetCodeFromNodeIdTool:
         Returns dictionary containing node code, docstring, and file location details.
         """
 
-    def __init__(self, sql_db: Session, user_id: str):
+    def __init__(self, sql_db: Session, user_id: str, driver=None):
         self.sql_db = sql_db
         self.user_id = user_id
-        self.neo4j_driver = self._create_neo4j_driver()
+        self._owns_driver = driver is None
+        self.neo4j_driver = self._create_neo4j_driver() if driver is None else driver
 
     def _create_neo4j_driver(self) -> GraphDatabase.driver:
         neo4j_config = config_provider.get_neo4j_config()
@@ -164,7 +165,7 @@ class GetCodeFromNodeIdTool:
             return file_path
 
     def __del__(self):
-        if hasattr(self, "neo4j_driver"):
+        if hasattr(self, "neo4j_driver") and getattr(self, "_owns_driver", True):
             self.neo4j_driver.close()
 
 

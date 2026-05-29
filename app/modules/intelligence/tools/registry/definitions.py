@@ -157,10 +157,10 @@ TOOL_DEFINITIONS: Dict[str, dict] = {
         "idempotent": True,
     },
     # Simics DML device tools
-    "simics_device_list_banks": {
+    "explore_simics_device": {
         "tier": "high",
         "category": "knowledge_graph",
-        "short_description": "List all banks, registers, and fields of a Simics DML device (with node IDs).",
+        "short_description": "Explore all banks, registers, fields, and interface nodes of a Simics DML device (with node IDs).",
         "read_only": True,
         "idempotent": True,
     },
@@ -171,24 +171,45 @@ TOOL_DEFINITIONS: Dict[str, dict] = {
         "read_only": False,
         "idempotent": True,
     },
-    "get_register_side_effect": {
+    "list_simics_device_feature": {
         "tier": "high",
         "category": "knowledge_graph",
-        "short_description": "Return the simulated read/write side effects for a single DML register (analyses on-demand if not yet done).",
+        "short_description": "List Simics DML device analysis results (registers, events, FSMs, interfaces, capability keywords) via the 'feature' parameter; triggers analysis on-demand if needed.",
         "read_only": False,
         "idempotent": True,
     },
-    "get_capability_keywords": {
+    "analyze_interface": {
         "tier": "high",
         "category": "knowledge_graph",
-        "short_description": "Return the device-level capability keyword set derived from all register side-effect analyses (runs analysis on-demand if needed).",
+        "short_description": "Analyse every input/output interface simulation features of a Simics DML device and save interface capability_keywords to storage.",
         "read_only": False,
         "idempotent": True,
     },
-    "list_register_side_effect": {
+    "analyze_fsm": {
         "tier": "high",
         "category": "knowledge_graph",
-        "short_description": "List all analysed register side-effects for a Simics DML device, running analysis first if needed.",
+        "short_description": "Analyse FSM (finite-state machine) behavior of a Simics DML device and save FSM results to storage.",
+        "read_only": False,
+        "idempotent": True,
+    },
+    "analyze_event": {
+        "tier": "high",
+        "category": "knowledge_graph",
+        "short_description": "Analyse event scheduling behavior of a Simics DML device and save event results to storage.",
+        "read_only": False,
+        "idempotent": True,
+    },
+    "analyze_capability": {
+        "tier": "high",
+        "category": "knowledge_graph",
+        "short_description": "Run the full MAP/REDUCE capability-analysis pipeline for a Simics DML device and save capability specs to storage.",
+        "read_only": False,
+        "idempotent": True,
+    },
+    "list_capability": {
+        "tier": "high",
+        "category": "knowledge_graph",
+        "short_description": "List hardware capability descriptions for a Simics DML device; runs analysis on-demand if not yet generated.",
         "read_only": False,
         "idempotent": True,
     },
@@ -344,14 +365,20 @@ CODE_GEN_ADD_WHEN_NON_LOCAL: List[str] = [
 ]
 CODE_GEN_EXCLUDE_IN_LOCAL: List[str] = ["show_diff"]
 
+SIMICS_DEVICE_TOOLS: List[str] = [
+    "explore_simics_device",
+    "analyze_register_side_effect",
+    "analyze_interface",
+    "analyze_fsm",
+    "analyze_event",
+    "analyze_capability",
+    "list_simics_device_feature",
+    "list_capability",
+]
+
 GENERAL_PURPOSE_TOOLS: List[str] = [
     "webpage_extractor",
     "web_search_tool",
-    "simics_device_list_banks",
-    "analyze_register_side_effect",
-    "get_register_side_effect",
-    "list_register_side_effect",
-    "get_capability_keywords",
 ]
 
 # --- Phase 2: Scoped tool sets for supervisor and subagents ---
@@ -521,6 +548,11 @@ ALLOW_LIST_DEFINITIONS: List[AllowListDefinition] = [
     AllowListDefinition(
         name="integration_linear",
         tool_names=INTEGRATION_LINEAR_TOOLS,
+        tier_filter=None,
+    ),
+    AllowListDefinition(
+        name="simics_device",
+        tool_names=SIMICS_DEVICE_TOOLS,
         tier_filter=None,
     ),
 ]

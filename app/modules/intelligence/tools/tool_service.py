@@ -113,26 +113,29 @@ from .todo_management_tool import create_todo_management_tools
 from .code_changes_manager import create_code_changes_management_tools
 from .requirement_verification_tool import create_requirement_verification_tools
 from .wiki_tools.write_wiki_page_tool import get_write_wiki_page_tool
-from app.modules.intelligence.tools.simics_device_tools.simics_device_list_banks_tool import (
-    get_simics_device_list_banks_tool,
+from app.modules.intelligence.tools.simics_device_tools.explore_simics_device_tool import (
+    get_explore_simics_device_tool,
 )
 from app.modules.intelligence.tools.simics_device_tools.analyze_register_side_effect_tool import (
     get_analyze_register_side_effect_tool,
 )
-from app.modules.intelligence.tools.simics_device_tools.list_register_side_effect_tool import (
-    list_register_side_effect_tool,
-)
-from app.modules.intelligence.tools.simics_device_tools.get_register_side_effect_tool import (
-    get_register_side_effect_tool,
-)
-from app.modules.intelligence.tools.simics_device_tools.get_capability_keywords_tool import (
-    get_capability_keywords_tool,
+from app.modules.intelligence.tools.simics_device_tools.analyze_interface_tool import (
+    get_analyze_interface_tool,
 )
 from app.modules.intelligence.tools.simics_device_tools.analyze_capability_tool import (
     get_analyze_capability_tool,
 )
 from app.modules.intelligence.tools.simics_device_tools.list_capability_tool import (
     get_list_capability_tool,
+)
+from app.modules.intelligence.tools.simics_device_tools.analyze_fsm_tool import (
+    get_analyze_fsm_tool,
+)
+from app.modules.intelligence.tools.simics_device_tools.analyze_event_tool import (
+    get_analyze_event_tool,
+)
+from app.modules.intelligence.tools.simics_device_tools.list_simics_device_feature import (
+    get_list_simics_device_feature_tool,
 )
 
 
@@ -316,25 +319,18 @@ class ToolService:
         tools["write_wiki_page"] = get_write_wiki_page_tool()
 
         # Simics DML device tools
-        tools["simics_device_list_banks"] = get_simics_device_list_banks_tool(
+        tools["explore_simics_device"] = get_explore_simics_device_tool(
             self.db, self.user_id
         )
         tools["analyze_register_side_effect"] = get_analyze_register_side_effect_tool(
             self.db, self.user_id
         )
-        tools["list_register_side_effect"] = list_register_side_effect_tool(
-            self.db, self.user_id
-        )
-        tools["get_register_side_effect"] = get_register_side_effect_tool(
-            self.db, self.user_id
-        )
-        tools["get_capability_keywords"] = get_capability_keywords_tool(
-            self.db, self.user_id
-        )
-        tools["analyze_capability"] = get_analyze_capability_tool(
-            self.db, self.user_id
-        )
-        tools["list_capability"] = get_list_capability_tool(
+        tools["analyze_interface"] = get_analyze_interface_tool(self.db, self.user_id)
+        tools["analyze_capability"] = get_analyze_capability_tool(self.db, self.user_id)
+        tools["analyze_fsm"] = get_analyze_fsm_tool(self.db, self.user_id)
+        tools["analyze_event"] = get_analyze_event_tool(self.db, self.user_id)
+        tools["list_capability"] = get_list_capability_tool(self.db, self.user_id)
+        tools["list_simics_device_feature"] = get_list_simics_device_feature_tool(
             self.db, self.user_id
         )
 

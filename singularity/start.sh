@@ -45,9 +45,11 @@ if ! command -v nvm &>/dev/null; then
 else
     echo "[prereq] Installing/updating Node.js via nvm ..."
     # Pin to LTS instead of 'node' (latest) — lerna v6 is not tested against
-    # Node.js v22+ and fails bootstrap on Node.js v26.
+    # current Node.js releases and fails bootstrap on Node.js v26.
     nvm install --lts
     nvm use --lts
+    export PATH="${NVM_BIN}:${PATH}"
+    hash -r
     echo "[prereq] node active: $(node --version), npm: $(npm --version)"
 fi
 

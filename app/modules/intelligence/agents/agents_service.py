@@ -192,7 +192,7 @@ class AgentsService:
                     "hardware-software interaction workflows, and method call graphs."
                 ),
                 agent=simics_device_wiki_agent.SimicsDeviceWikiAgent(
-                    llm_provider, tools_provider, prompt_provider
+                    llm_provider, tools_provider, prompt_provider, sql_db=self.db
                 ),
             ),
         }

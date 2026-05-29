@@ -154,15 +154,15 @@ async def list_register_side_effect(params: RegisterSideEffectParams) -> dict:
     from app.modules.intelligence.tools.simics_device_tools.device_storage import (  # type: ignore
         get_device_storage,
     )
-    from app.modules.intelligence.tools.simics_device_tools.list_register_side_effect_tool import (  # type: ignore
-        _build_output,
+    from app.modules.intelligence.tools.simics_device_tools.list_simics_device_feature import (  # type: ignore
+        _build_register_section,
     )
 
     storage = get_device_storage(
         project_id=params.project_id,
         device_name=params.device_name,
     )
-    result = _build_output(storage)
+    result = _build_register_section(storage)
     # print(f"  [Tool] list_register_side_effect result: {result}")
     return result
 

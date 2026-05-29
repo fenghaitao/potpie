@@ -231,38 +231,33 @@ def gen_scip(
         raise RuntimeError(f"Could not extract device name from {device_file} (missing 'device <name>;' declaration)")
 
     scip_out = Path(scip_output) if scip_output else Path(f"{device_name}.scip")
-
-    print(f"Device name : {device_name}")
-    print(f"SCIP output : {scip_out}")
+    if scip_out.exists():
+        scip_out.unlink()
 
     # ── STEP 3: run dfa ───────────────────────────────────────────────────────
-    _DFA_TIMEOUT = int(os.getenv("DML_DFA_TIMEOUT", "600"))  # 10 min default
+    _DFA_TIMEOUT = int(os.getenv("DML_DFA_TIMEOUT", "1200"))  # 20 min default
     print(f"Running {dfa} (timeout={_DFA_TIMEOUT}s) ......")
-    try:
-        result = subprocess.run(
-            [
-                str(dfa),
-                "--compile-info", str(compile_info_path),
-                "--workspace", str(root_path_obj),
-                "--scip-output", str(scip_out),
-                str(dls),
-                str(device_file),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=_DFA_TIMEOUT,
+    result = subprocess.run(
+        [
+            str(dfa),
+            "--compile-info", str(compile_info_path),
+            "--workspace", str(root_path_obj),
+            "--scip-output", str(scip_out),
+            str(dls),
+            str(device_file),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=_DFA_TIMEOUT,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"dfa failed (exit {result.returncode}):\n"
+            f"STDOUT:\n{result.stdout}\n"
+            f"STDERR:\n{result.stderr}"
         )
-        if result.stdout:
-            print(result.stdout)
-        if result.stderr:
-            print(result.stderr, file=sys.stderr)
-        if result.returncode != 0:
-            raise subprocess.CalledProcessError(result.returncode, "dfa")
-    except subprocess.CalledProcessError as e:
-        print(f"Error running dfa (exit code {e.returncode}): {e}", file=sys.stderr)
-    except Exception as e:
-        print(f"Error running dfa: {e}", file=sys.stderr)
 
+    print(f"Device name : {device_name}")
     print(f"SCIP index: {scip_out}")
     return device_name, str(scip_out)
 
@@ -555,7 +550,13 @@ def build_nodes_and_relationship(device_name: str, device_file: str, scip_path: 
                                 else:
                                     interfaces[iface_sym].add(parent_sym)
                             implement_range = (parent_sym, iface_sym, start_line, end_line)
-                    continue
+                            continue
+                    else:
+                        kind = "port"
+                        if descriptor not in interfaces:
+                            interfaces[descriptor] = {descriptor}
+                        else:
+                            interfaces[descriptor].add(descriptor)
 
                 code_str = "\n".join(code_text[start_line:end_line + 1])
 
