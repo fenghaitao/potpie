@@ -658,6 +658,34 @@ class LightRAGQueryService:
         param = QueryParam(mode=mode, only_need_context=only_need_context)
         return await rag.aquery(effective_question, param=param)
 
+    async def query_with_context(
+        self,
+        question: str,
+        *,
+        user_id: str,
+        project_id: str,
+        mode: QueryMode = "hybrid",
+        summarize: bool = False,
+    ) -> dict:
+        """Run a query and return both the LightRAG context and the LLM answer.
+
+        Performs two ``rag.aquery()`` calls:
+        1. ``only_need_context=True``  — retrieves the raw knowledge-graph context
+           (entities, relations, source chunks) without an LLM call.
+        2. Normal query — uses the same context internally and calls the LLM for
+           the answer (LightRAG may cache the embedding/retrieval internally).
+
+        Returns:
+            dict with keys ``question``, ``answer``, and ``context`` (raw string).
+        """
+        from lightrag import QueryParam
+
+        effective_question = _SUMMARIZE_PROMPT if summarize else question
+        rag = await self._get_or_create_rag(user_id, project_id)
+        context = await rag.aquery(effective_question, param=QueryParam(mode=mode, only_need_context=True))
+        answer = await rag.aquery(effective_question, param=QueryParam(mode=mode))
+        return {"question": question, "answer": answer or "", "context": context or ""}
+
     async def diff(
         self,
         *,
