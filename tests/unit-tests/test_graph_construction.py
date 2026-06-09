@@ -127,6 +127,11 @@ def _make_repo_map() -> RepoMap:
         rm.dml_docs = {}
         rm._scip_repo_dir = None
         rm._scip_repo_mtime = None
+        rm._scip_dml_repo_dir = None
+        rm._scip_dml_repo_mtime = {}
+        rm.cpp_docs = {}
+        rm._scip_cpp_repo_dir = None
+        rm._scip_cpp_repo_mtime = None
         rm.tree_cache = {}
     return rm
 
@@ -224,6 +229,8 @@ def _run_create_graph(
     rm.get_tags = fake_get_tags
     rm.get_mtime = lambda fname: 1.0
     rm.io.read_text.side_effect = fake_read_text
+    # Keep SCIP mode deterministic for virtual repos: avoid real indexer side-effects.
+    rm._run_scip_indexing = lambda *args, **kwargs: None
 
     with (
         patch("os.walk", side_effect=fake_walk),

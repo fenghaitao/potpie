@@ -140,7 +140,17 @@ def identify_provider_from_error(error: Exception) -> str:
 
 def is_recoverable_error(error: Exception, settings: RetrySettings) -> bool:
     """Determine if an error is recoverable based on retry settings"""
-    error_str = str(error).lower()
+    # Build error string from this exception and any chained/wrapped causes
+    parts = [str(error).lower()]
+    cause = getattr(error, "__cause__", None) or getattr(error, "__context__", None)
+    if cause:
+        parts.append(str(cause).lower())
+    # InstructorRetryException stores failed attempts with nested exceptions
+    for attr in ("last_completion", "messages", "n_attempts", "args"):
+        val = getattr(error, attr, None)
+        if val:
+            parts.append(str(val).lower())
+    error_str = " ".join(parts)
     provider = identify_provider_from_error(error)
 
     # Check for timeout errors
@@ -1183,6 +1193,7 @@ class ProviderService:
                     strict=True,
                     temperature=params.get("temperature", 0.3),
                     max_tokens=params.get("max_tokens"),
+                    max_retries=0,  # Let robust_llm_call handle retries with proper backoff
                     **request_kwargs,
                 )
             return response

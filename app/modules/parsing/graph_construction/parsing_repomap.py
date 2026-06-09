@@ -25,7 +25,7 @@ from app.modules.utils.logger import setup_logger
 
 logger = setup_logger(__name__)
 
-# Optional SCIP integrations for precise Python and DML symbol resolution
+# Optional SCIP integrations for precise Python, DML, and C/C++ symbol resolution
 try:
     import sys as _sys
     _SCIP_DIR = str(Path(__file__).resolve().parents[4] / "scip")
@@ -38,6 +38,13 @@ try:
     from scip_dml import (  # noqa: E402
         gen_scip as dml_gen_scip,
         build_nodes_and_relationship as dml_build_nodes,
+    )
+    from scip_clang import (  # noqa: E402
+        load_index as scip_clang_load_index,
+        build_document_records as scip_clang_build_document_records,
+        find_scip_clang_binary,
+        run_scip_clang,
+        CPP_EXTENSIONS,
     )
     _SCIP_AVAILABLE = True
 except (
@@ -55,6 +62,11 @@ except (
     scip_build_document_records = lambda *args, **kwargs: None
     dml_gen_scip = lambda *args, **kwargs: None
     dml_build_nodes = lambda *args, **kwargs: None
+    scip_clang_load_index = lambda *args, **kwargs: None
+    scip_clang_build_document_records = lambda *args, **kwargs: None
+    find_scip_clang_binary = lambda *args, **kwargs: None
+    run_scip_clang = lambda *args, **kwargs: False
+    CPP_EXTENSIONS = frozenset({".c", ".cpp", ".cc", ".cxx", ".h", ".hpp"})
 
 # tree_sitter is throwing a FutureWarning
 warnings.simplefilter("ignore", category=FutureWarning)
@@ -124,6 +136,9 @@ class RepoMap:
         self.dml_docs = {}  # populated by _run_scip_indexing for DML files
         self._scip_dml_repo_dir = None   # repo_dir that self.dml_docs corresponds to
         self._scip_dml_repo_mtime: dict[str, float] = {}  # {"project/device.dml": mtime}
+        self.cpp_docs = {}  # populated by _run_scip_indexing for C/C++ files
+        self._scip_cpp_repo_dir = None   # repo_dir that self.cpp_docs corresponds to
+        self._scip_cpp_repo_mtime = None # newest C/C++ mtime when index was built
 
     def get_repo_map(
         self, chat_files, other_files, mentioned_fnames=None, mentioned_idents=None
@@ -226,6 +241,15 @@ class RepoMap:
                     self.dml_docs.get(rel_fname) or self.dml_docs.get(Path(rel_fname)), fname, rel_fname
                 ))
 
+            # Use SCIP-derived tags for C/C++ files when available
+            file_ext = os.path.splitext(fname)[1]
+            if file_ext in CPP_EXTENSIONS and self.cpp_docs:
+                if rel_fname not in self.cpp_docs:
+                    return []
+                return list(self._scip_tags_for_cpp(
+                    self.cpp_docs[rel_fname], fname, rel_fname
+                ))
+
         data = list(self.get_tags_raw(fname, rel_fname))
 
         return data
@@ -324,6 +348,49 @@ class RepoMap:
         logger.info(
             f"Extracted {defs_count} definitions and {refs_count} relationships from SCIP DML record for {doc_record.relative_path}"
         )
+
+    def _scip_tags_for_cpp(self, doc_record, fname, rel_fname):
+        """Yield Tag namedtuples from a C/C++ SCIP DocumentRecord.
+
+        Maps scip-clang symbols to the same Tag format that tree-sitter
+        get_tags_raw produces.  Follows the same pattern as
+        ``_scip_tags_for_python``: definitions become ``kind="def"`` tags,
+        references become ``kind="ref"`` tags.
+
+        ``tag.name`` carries the SCIP-derived fully-qualified symbol so that
+        def→ref matching in create_graph is compiler-accurate.
+        """
+        # Read file for text extraction
+        code = self.io.read_text(fname) or ""
+        file_lines = code.splitlines()
+
+        for defn in doc_record.definitions:
+            node_text = ""
+            end_line = defn.end_line if defn.end_line >= defn.line else defn.line
+            node_text = "\n".join(file_lines[defn.line : end_line + 1])
+            yield Tag(
+                rel_fname=rel_fname,
+                fname=fname,
+                name=defn.symbol,
+                source=None,
+                kind="def",
+                line=defn.line,
+                end_line=end_line,
+                type=defn.kind,
+                text=node_text,
+            )
+        for refn in doc_record.references:
+            yield Tag(
+                rel_fname=rel_fname,
+                fname=fname,
+                name=refn.target,
+                source=refn.source,
+                kind="ref",
+                line=refn.line,
+                end_line=refn.end_line if refn.end_line >= 0 else refn.line,
+                type=refn.kind,
+                text="",
+            )
 
     def get_tags_raw(self, fname, rel_fname):
         lang = filename_to_lang(fname)
@@ -879,6 +946,21 @@ class RepoMap:
                         pass
         return newest
 
+    @staticmethod
+    def _newest_cpp_mtime(repo_dir: str) -> float:
+        """Return the newest mtime among C/C++ files under repo_dir (0 if none)."""
+        newest = 0.0
+        for root, _dirs, files in os.walk(repo_dir):
+            for f in files:
+                if os.path.splitext(f)[1] in CPP_EXTENSIONS:
+                    try:
+                        mt = os.path.getmtime(os.path.join(root, f))
+                        if mt > newest:
+                            newest = mt
+                    except OSError:
+                        pass
+        return newest
+
     def _run_scip_indexing(self, repo_dir, file_ext=".py"):
         """Run SCIP indexing on repo_dir for the given file extension.
 
@@ -889,11 +971,14 @@ class RepoMap:
         ``scip_dml.build_nodes_and_relationship`` via :mod:`scip_dml` and
         populates ``self.dml_docs``.
 
+        When ``file_ext`` is ``".cpp"``, runs ``scip-clang`` and populates
+        ``self.cpp_docs``.
+
         Results are cached per (repo_dir, newest-file-mtime) pair so
         repeated calls with the same unchanged repo are cheap.
         """
         if not _SCIP_AVAILABLE:
-            logger.info("SCIP bindings not available, skipping Python/DML SCIP indexing")
+            logger.info("SCIP bindings not available, skipping Python/DML/C++ SCIP indexing")
             return
         if file_ext == ".py":
             # ── Python SCIP via scip-python ─────────────────────────────────
@@ -994,13 +1079,17 @@ class RepoMap:
             # ── Step 1: read dlsconfig.json ──────────────────────────────────
             dlsconfig_path = os.path.join(repo_dir, "dlsconfig.json")
             if not os.path.exists(dlsconfig_path):
-                raise FileNotFoundError(
-                    f"dlsconfig.json not found at {dlsconfig_path}. "
-                    "DML SCIP indexing requires a dlsconfig.json file at the repo root "
-                    "that lists the devices to index (see docs/scip_dml_design.md). "
-                    "Graph creation cannot proceed — either add dlsconfig.json or remove "
-                    "'*.dml' from the 'language' list in .potpieallowed.json."
+                # raise FileNotFoundError(
+                #     f"dlsconfig.json not found at {dlsconfig_path}. "
+                #     "DML SCIP indexing requires a dlsconfig.json file at the repo root "
+                #     "that lists the devices to index (see docs/scip_dml_design.md). "
+                #     "Graph creation cannot proceed — either add dlsconfig.json or remove "
+                #     "'*.dml' from the 'language' list in .potpieallowed.json."
+                # )
+                logger.warning(
+                    f"dlsconfig.json not found at {dlsconfig_path}. Skipping DML SCIP indexing."
                 )
+                return
             with open(dlsconfig_path, "r", encoding="utf-8") as _f:
                 dlsconfig = json.load(_f)
 
@@ -1077,6 +1166,94 @@ class RepoMap:
 
             self._scip_dml_repo_dir = repo_dir
 
+        elif file_ext == ".cpp":
+            # ── C/C++ SCIP via scip-clang ───────────────────────────────────
+            logger.info(f"Running SCIP indexing for C/C++ files in repo_dir: {repo_dir}")
+            # ── cache check ──────────────────────────────────────────────────
+            current_mtime = self._newest_cpp_mtime(repo_dir)
+            if (
+                self._scip_cpp_repo_dir == repo_dir
+                and self._scip_cpp_repo_mtime == current_mtime
+                and self.cpp_docs
+            ):
+                logger.debug("SCIP C/C++ index cache hit — reusing previous results")
+                return
+
+            # Verify scip-clang binary is available
+            scip_clang_bin = find_scip_clang_binary()
+            if not scip_clang_bin:
+                logger.warning(
+                    "scip-clang not found on PATH or via SCIP_CLANG_BIN. "
+                    "Falling back to tree-sitter for C/C++ files. "
+                    "Install with: bash code-graph-providers/scip-languages/setup-scip-clang.sh"
+                )
+                self.cpp_docs = {}
+                return
+
+            scip_output = None
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".scip", delete=False) as tmp:
+                    scip_output = tmp.name
+
+                # scip-clang requires a compile_commands.json to know how files
+                # are compiled.  Look for it in the repo root.
+                compile_commands = os.path.join(repo_dir, "compile_commands.json")
+                if not os.path.exists(compile_commands):
+                    logger.warning(
+                        f"compile_commands.json not found in {repo_dir}. "
+                        "scip-clang requires a compilation database. "
+                        "Generate one with: cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON . "
+                        "or bear -- make"
+                    )
+                    self.cpp_docs = {}
+                    return
+
+                logger.info(
+                    f"Running scip-clang on {repo_dir}, "
+                    f"binary: {scip_clang_bin}, output: {scip_output}"
+                )
+
+                success = run_scip_clang(repo_dir, compile_commands, scip_output, timeout=300)
+
+                if success and os.path.exists(scip_output):
+                    index = scip_clang_load_index(scip_output)
+                    self.cpp_docs = scip_clang_build_document_records(index)
+                    self._scip_cpp_repo_dir = repo_dir
+                    self._scip_cpp_repo_mtime = current_mtime
+                    logger.info(
+                        f"SCIP C/C++ indexing completed: {len(self.cpp_docs)} files indexed"
+                    )
+                else:
+                    logger.warning(
+                        "scip-clang failed to produce an index. "
+                        "Falling back to tree-sitter for C/C++ files. "
+                        "Ensure compile_commands.json exists in the project root."
+                    )
+                    self.cpp_docs = {}
+
+            except FileNotFoundError:
+                logger.warning(
+                    "scip-clang not found, "
+                    "falling back to tree-sitter for C/C++ files"
+                )
+                self.cpp_docs = {}
+            except subprocess.TimeoutExpired:
+                logger.warning(
+                    "scip-clang timed out after 300s — repo may be too large. "
+                    "Falling back to tree-sitter for C/C++ files"
+                )
+                self.cpp_docs = {}
+            except Exception as e:
+                logger.warning(f"SCIP C/C++ indexing failed: {e}, falling back to tree-sitter")
+                self.cpp_docs = {}
+            finally:
+                # Clean up temp file in all cases
+                if scip_output and os.path.exists(scip_output):
+                    try:
+                        os.unlink(scip_output)
+                    except OSError:
+                        pass
+
     def create_graph(self, repo_dir):
         G = nx.MultiDiGraph()
         defines = defaultdict(set)
@@ -1132,10 +1309,12 @@ class RepoMap:
         # Attempt SCIP indexing before the main walk; _run_scip_indexing
         # no-ops quickly if the indexer is unavailable or the repo has no
         # matching files (the index will simply contain zero documents).
-        if _allowed_suffixes and ".py" in _allowed_suffixes:
+        if (not _allowed_suffixes or ".py" in _allowed_suffixes):
             self._run_scip_indexing(repo_dir, ".py")
-        if _allowed_suffixes and ".dml" in _allowed_suffixes:
+        if (not _allowed_suffixes or ".dml" in _allowed_suffixes):
             self._run_scip_indexing(repo_dir, ".dml")
+        if (not _allowed_suffixes or _allowed_suffixes & CPP_EXTENSIONS):
+            self._run_scip_indexing(repo_dir, ".cpp")
 
         for root, dirs, files in os.walk(repo_dir):
             # Get relative path from repo_dir to avoid skipping paths that contain .repos_local etc.
@@ -1248,6 +1427,8 @@ class RepoMap:
                     using_scip = _SCIP_AVAILABLE and bool(self.python_docs)
                 elif file_ext == ".dml":
                     using_scip = _SCIP_AVAILABLE and bool(self.dml_docs)
+                elif file_ext in CPP_EXTENSIONS:
+                    using_scip = _SCIP_AVAILABLE and bool(self.cpp_docs)
                 else:
                     using_scip = False
                 tags = self.get_tags(file_path, file_rel_path)

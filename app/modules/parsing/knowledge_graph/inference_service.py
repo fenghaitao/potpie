@@ -681,6 +681,8 @@ class InferenceService:
         #   prompt ≤ 64K, completion ≤ 12K (separate, not a shared pool)
         if model_str == "github_copilot/gpt-4o":
             return 64000
+        if model_str == "github_copilot/gpt-4o-mini":
+            return 12288
         # copilot_cli SDK: use the explicit prompt_limit from the model config,
         # which reflects the actual SDK-enforced limit (not the native context
         # window). E.g. Claude has 200K native context but Copilot CLI caps
@@ -839,7 +841,7 @@ class InferenceService:
             max_out = int(os.environ.get("INFERENCE_MAX_OUTPUT_TOKENS", "16384"))
         # github_copilot/gpt-4o caps around 12k despite declared higher limits
         model = (self.provider_service.inference_config.model or "").strip()
-        if model == "github_copilot/gpt-4o":
+        if model == "github_copilot/gpt-4o" or model == "github_copilot/gpt-4o-mini":
             max_out = min(int(max_out), 12288)
         return max(1024, int(max_out))
 
@@ -1382,15 +1384,28 @@ class InferenceService:
         embedding_times:   List[float] = []
         total_cache_stored_count = 0
 
+        # Delay between consecutive LLM requests to avoid rate-limit bursts.
+        # Configurable via INFERENCE_BATCH_DELAY_SECONDS (default 2s for GitHub Copilot).
+        try:
+            batch_delay = float(os.environ.get("INFERENCE_BATCH_DELAY_SECONDS", "2.0"))
+        except (TypeError, ValueError):
+            batch_delay = 2.0
+
         async def process_batch(
             batch: List[DocstringRequest],
             batch_index: int,
             total: int,
             phase: str = "primary",
+            chunk_local_index: int = 0,
         ) -> Tuple[List[DocstringNode], List[DocstringRequest]]:
             """Make one LLM call, write results to cache+Neo4j immediately.
             Returns (docstrings_obtained, skipped_requests)."""
             nonlocal total_cache_stored_count
+            # Stagger requests within a chunk to reduce rate-limit pressure.
+            # Each task waits (chunk_local_index * delay) so requests are spread
+            # evenly over time instead of bursting at the semaphore boundary.
+            if batch_delay > 0 and chunk_local_index > 0:
+                await asyncio.sleep(batch_delay * chunk_local_index)
             async with semaphore:
                 batch_start = time.time()
                 logger.info(
@@ -1524,6 +1539,8 @@ class InferenceService:
             batch_chunk_size = max(
                 1, int(os.environ.get("INFERENCE_BATCH_CHUNK_SIZE", "200"))
             )
+            logger.info(
+                f"[INFERENCE] Using batch chunk size of {batch_chunk_size}")
         except (TypeError, ValueError):
             batch_chunk_size = 200
 
@@ -1536,7 +1553,7 @@ class InferenceService:
             chunk = batches[chunk_start:chunk_end]
             chunk_results = await asyncio.gather(
                 *[
-                    process_batch(b, chunk_start + i, total_primary, "primary")
+                    process_batch(b, chunk_start + i, total_primary, "primary", chunk_local_index=i)
                     for i, b in enumerate(chunk)
                 ]
             )
@@ -1573,7 +1590,8 @@ class InferenceService:
                 break
             logger.info(
                 f"[INFERENCE] Retry attempt {attempt + 1}/{max_retry_attempts}: "
-                f"{len(all_skipped)} nodes to retry",
+                f"{len(all_skipped)} nodes to retry ",
+                f"chunk_size={batch_chunk_size}",
                 project_id=repo_id,
                 retry_attempt=attempt + 1,
                 retry_max_attempts=max_retry_attempts,
@@ -1587,7 +1605,7 @@ class InferenceService:
                 r_chunk = retry_batches[r_chunk_start:r_chunk_end]
                 r_results = await asyncio.gather(
                     *[
-                        process_batch(b, r_chunk_start + i, total_retry, f"retry-{attempt + 1}")
+                        process_batch(b, r_chunk_start + i, total_retry, f"retry-{attempt + 1}", chunk_local_index=i)
                         for i, b in enumerate(r_chunk)
                     ]
                 )
