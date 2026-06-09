@@ -247,6 +247,9 @@ class ProjectResource(BaseResource):
     async def delete(self, project_id: str) -> None:
         """Delete a project and its associated data.
 
+        Cleans up Neo4j knowledge graph nodes/edges, search indices,
+        and the PostgreSQL project record.
+
         Args:
             project_id: Project to delete
 
@@ -256,6 +259,31 @@ class ProjectResource(BaseResource):
         """
         service, session = self._get_service()
         try:
+            # 1. Clean up Neo4j knowledge graph (nodes + edges)
+            try:
+                async with self._neo4j_manager.driver.session() as neo4j_session:
+                    await neo4j_session.run(
+                        "MATCH (n {repoId: $project_id}) DETACH DELETE n",
+                        project_id=project_id,
+                    )
+                logger.info(f"Cleaned up Neo4j graph for project: {project_id}")
+            except Exception as neo4j_err:
+                logger.warning(
+                    f"Neo4j graph cleanup failed for project {project_id}: {neo4j_err}"
+                )
+
+            # 2. Clean up search index entries in PostgreSQL
+            try:
+                from app.modules.search.search_service import SearchService
+                search_service = SearchService(session)
+                search_service.delete_project_index(project_id)
+                logger.info(f"Cleaned up search index for project: {project_id}")
+            except Exception as search_err:
+                logger.warning(
+                    f"Search index cleanup failed for project {project_id}: {search_err}"
+                )
+
+            # 3. Delete the project record from PostgreSQL
             await service.delete_project(project_id)
             logger.info(f"Deleted project: {project_id}")
 
