@@ -6,6 +6,7 @@ full structural inventory:
     DEVICE → BANK → REGISTER → (FIELD)+          — register banks (FSM banks excluded)
     DEVICE → BANK → [:IMPLEMENTS] → FSM_TEMPLATE  — finite-state machines
     DEVICE → EVENT                                 — event nodes
+    DEVICE → ATTRIBUTE                             — attribute nodes
     DEVICE → PORT  (direct or via GROUP)           — input interfaces
     DEVICE → CONNECT (direct or via GROUP)         — output interfaces
 
@@ -56,6 +57,14 @@ Output schema (JSON-serialisable dict)::
           "text":      "<event text or empty string>"
         }
       ],
+      "attributes": [
+        {
+          "node_id":   "<attribute-node-id>",
+          "name":      "<attribute-name>",
+          "docstring": "<attribute docstring or empty string>",
+          "text":      "<attribute text or empty string>"
+        }
+      ],
       "interfaces": {
         "input": [
           {"node_id": "<port-node-id>", "name": "<port-name>", "docstring": ""}
@@ -67,8 +76,8 @@ Output schema (JSON-serialisable dict)::
     }
 
 Registers with no FIELD children have an empty ``fields`` list.
-The ``interfaces``, ``fsms``, and ``events`` keys are always present; their
-lists may be empty when the device has no matching nodes.
+The ``interfaces``, ``fsms``, ``events``, and ``attributes`` keys are always
+present; their lists may be empty when the device has no matching nodes.
 
 .. note::
    The old return type was a bare list of bank dicts.  It is now a dict with
@@ -104,8 +113,9 @@ _TOOL_DESCRIPTION = """List all banks, registers, fields, FSMs, events, and inte
 Queries the Neo4j code graph and returns the full structural inventory of the named
 device: every register bank it contains (FSM banks excluded), every register in each
 bank, every bit-field in each register, every finite-state machine (BANK nodes that
-implement the FSM template), every EVENT node, plus all PORT (input) and CONNECT
-(output) interface nodes — together with their Neo4j node_id, name, and docstring.
+implement the FSM template), every EVENT node, every ATTRIBUTE node, plus all PORT
+(input) and CONNECT (output) interface nodes — together with their Neo4j node_id,
+name, and docstring.
 
 BANK nodes that implement the template
 ``common/code/abstractions/fsm/fsm.dml:fsm`` are excluded from the ``banks`` list
@@ -132,6 +142,7 @@ Returns a JSON dict with:
   - fsms       : list of FSM objects {node_id, name, docstring} — BANK nodes that
                  implement ``common/code/abstractions/fsm/fsm.dml:fsm``.
   - events     : list of EVENT objects {node_id, name, docstring, text}.
+  - attributes : list of ATTRIBUTE objects {node_id, name, docstring, text}.
   - interfaces : dict with two keys:
       - input  : list of PORT node objects  {node_id, name, docstring}
       - output : list of CONNECT node objects {node_id, name, docstring}
@@ -162,7 +173,7 @@ class ExploreSimicsDeviceInput(BaseModel):
         default=False,
         description=(
             "When True, discard all cached structural data and force a fresh "
-            "graph traversal for every section (registers, interfaces, fsms, events). "
+            "graph traversal for every section (registers, interfaces, fsms, events, attributes). "
             "When False (default), only sections absent from the cache are re-queried."
         ),
     )
@@ -259,7 +270,7 @@ class ExploreSimicsDeviceTool:
         # refresh=False → query only the sections reported as missing.
         # ------------------------------------------------------------------
         to_explore = (
-            {"registers", "interfaces", "fsms", "events"} if refresh else set(missing)
+            {"registers", "interfaces", "fsms", "events", "attributes"} if refresh else set(missing)
         )
 
         if "registers" in to_explore:
@@ -293,6 +304,13 @@ class ExploreSimicsDeviceTool:
             )
             self._explore_events(storage, project_id, resolved_name, device_id)
             logger.info(f"ExploreSimicsDeviceTool: events done for '{resolved_name}'")
+
+        if "attributes" in to_explore:
+            logger.info(
+                f"ExploreSimicsDeviceTool: querying attributes for '{resolved_name}'…"
+            )
+            self._explore_attributes(storage, project_id, resolved_name, device_id)
+            logger.info(f"ExploreSimicsDeviceTool: attributes done for '{resolved_name}'")
 
         if not to_explore:
             logger.info(
@@ -427,9 +445,86 @@ class ExploreSimicsDeviceTool:
             f"{len(events)} event(s) for '{resolved_name}'"
         )
 
+    def _explore_attributes(
+        self,
+        storage: Any,
+        project_id: str,
+        resolved_name: str,
+        device_id: str,
+    ) -> None:
+        """Query ATTRIBUTE nodes from Neo4j, update storage, and clean keyword cache.
+
+        1. Clears the existing attribute analysis records and structural attributes section.
+        2. Queries ATTRIBUTE nodes directly contained by the device from the code graph.
+        3. Persists the new structural section and auto-populates pending attribute
+           records via :meth:`~device_storage.SimicsDeviceStorage.upsert_attribute_pending`.
+        4. Removes stale ``attribute``-type nodes from ``capability_keywords``.
+        """
+        storage.clear_attributes()
+        attributes = self._query_attributes(project_id, device_id, resolved_name)
+        storage.upsert_structure(
+            {
+                "attributes": attributes,
+                "no_attributes": len(attributes) == 0,
+            }
+        )
+        logger.info(
+            f"ExploreSimicsDeviceTool: _explore_attributes — "
+            f"{len(attributes)} attribute(s) for '{resolved_name}'"
+        )
+
     # ------------------------------------------------------------------
     # Core graph traversal
     # ------------------------------------------------------------------
+
+    def _query_attributes(
+        self, project_id: str, device_id: str, device_name: str
+    ) -> List[Dict[str, Any]]:
+        """Return a list of ATTRIBUTE dicts ``{node_id, name, docstring, file_path, text}``.
+
+        ATTRIBUTE nodes are directly contained by the device via a
+        ``DEVICE -[:CONTAINS]-> ATTRIBUTE`` path.
+        """
+        with self._driver.session(default_access_mode=READ_ACCESS) as session:
+            rows = list(
+                session.run(
+                    """
+                MATCH (d:NODE {repoId: $project_id, node_id: $device_id})
+                      -[:CONTAINS]->(a:NODE {repoId: $project_id, type: 'ATTRIBUTE'})
+                RETURN
+                    a.node_id   AS attr_id,
+                    a.name      AS attr_name,
+                    a.docstring AS attr_docstring,
+                    a.file_path AS attr_file_path,
+                    a.text      AS attr_text
+                ORDER BY a.name
+                """,
+                    project_id=project_id,
+                    device_id=device_id,
+                )
+            )
+
+        if not rows:
+            logger.info(
+                f"ExploreSimicsDeviceTool: no ATTRIBUTE nodes found under device '{device_name}'."
+            )
+
+        seen: Set[str] = set()
+        result = []
+        for r in rows:
+            nid = r["attr_id"]
+            if nid and nid not in seen:
+                seen.add(nid)
+                result.append(
+                    {
+                        "node_id": nid,
+                        "name": (r["attr_name"] or "").rsplit(":", 1)[-1].strip(),
+                        "docstring": (r["attr_docstring"] or "").strip(),
+                        "file_path": (r["attr_file_path"] or "").strip(),
+                        "text": (r["attr_text"] or "").strip(),
+                    }
+                )
+        return result
 
     def _query_device(self, project_id: str, device_name: str) -> tuple:
         """Return ``(resolved_name, device_id, None)`` or ``(device_name, "", error_dict)``.

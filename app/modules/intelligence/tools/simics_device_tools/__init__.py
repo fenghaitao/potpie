@@ -36,6 +36,10 @@ from app.modules.intelligence.tools.simics_device_tools.analyze_event_tool impor
     get_analyze_event_tool,
     AnalyzeEventTool,
 )
+from app.modules.intelligence.tools.simics_device_tools.analyze_attribute_tool import (
+    get_analyze_attribute_tool,
+    AnalyzeAttributeTool,
+)
 
 __all__ = [
     "SimicsDeviceStorage",
@@ -57,4 +61,6 @@ __all__ = [
     "get_analyze_fsm_tool",
     "AnalyzeEventTool",
     "get_analyze_event_tool",
+    "AnalyzeAttributeTool",
+    "get_analyze_attribute_tool",
 ]

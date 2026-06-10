@@ -134,6 +134,9 @@ from app.modules.intelligence.tools.simics_device_tools.analyze_fsm_tool import 
 from app.modules.intelligence.tools.simics_device_tools.analyze_event_tool import (
     get_analyze_event_tool,
 )
+from app.modules.intelligence.tools.simics_device_tools.analyze_attribute_tool import (
+    get_analyze_attribute_tool,
+)
 from app.modules.intelligence.tools.simics_device_tools.list_simics_device_feature import (
     get_list_simics_device_feature_tool,
 )
@@ -329,6 +332,7 @@ class ToolService:
         tools["analyze_capability"] = get_analyze_capability_tool(self.db, self.user_id)
         tools["analyze_fsm"] = get_analyze_fsm_tool(self.db, self.user_id)
         tools["analyze_event"] = get_analyze_event_tool(self.db, self.user_id)
+        tools["analyze_attribute"] = get_analyze_attribute_tool(self.db, self.user_id)
         tools["list_capability"] = get_list_capability_tool(self.db, self.user_id)
         tools["list_simics_device_feature"] = get_list_simics_device_feature_tool(
             self.db, self.user_id

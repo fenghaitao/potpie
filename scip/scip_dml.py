@@ -309,7 +309,7 @@ _PROTO_KIND_LABELS: dict[int, str] = {
 
 _COMPOSITE_OBJECT_TYPE = {'port', 'bank', 'register',
                           'field', 'group', 'connect',
-                          'event', "implement", 'device'} # 'attribute'
+                          'event', "implement", 'attribute', 'device'}
 
 def _resolve_kind(sym_info) -> str:
     """Return a human-readable kind label.
@@ -659,7 +659,7 @@ def build_nodes_and_relationship(device_name: str, device_file: str, scip_path: 
     if device_node:
         device_rec = get_record_for_path(records, device_node.locations[0])
         device_name = device_node.symbol
-        _direct_child_kinds = {"bank", "port", "connect", "event", "method", "group"}
+        _direct_child_kinds = {"bank", "port", "connect", "event", "method", "group", "attribute"}
         for defn in seen_definitions.values():
             if defn.kind not in _direct_child_kinds:
                 continue

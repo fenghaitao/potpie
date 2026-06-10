@@ -100,7 +100,7 @@ _REL_KIND_TO_EDGE_TYPE = {
 
 _SUPPORTED_DML_NODE_TYPES = {"device", "bank", "register", "field", "event", "port",
                              "connect", "implement", "template", "method","interface",
-                             "group"}
+                             "attribute", "group"}
 
 class RepoMap:
     # Parsing logic adapted from aider (https://github.com/paul-gauthier/aider)

@@ -16,6 +16,8 @@ DML device under one unified JSON file:
   │   └── {node_id, name, docstring}
   ├── events[]      — EVENT nodes directly contained by the device
   │   └── {node_id, name, docstring, text}
+  ├── attributes[]  — ATTRIBUTE nodes directly contained by the device
+  │   └── {node_id, name, docstring}
   └── interfaces{}
       ├── input[]   — PORT nodes
       │   └── {node_id, name, docstring}
@@ -201,6 +203,7 @@ class PipelineStep:
     INTERFACE_ANALYSIS = "interface_analysis"
     FSM_ANALYSIS = "fsm_analysis"
     EVENT_ANALYSIS = "event_analysis"
+    ATTRIBUTE_ANALYSIS = "attribute_analysis"
     # Step 3
     CAPABILITY_ANALYSIS = "capability_analysis"
 
@@ -211,6 +214,7 @@ ALL_PIPELINE_STEPS: tuple = (
     PipelineStep.INTERFACE_ANALYSIS,
     PipelineStep.FSM_ANALYSIS,
     PipelineStep.EVENT_ANALYSIS,
+    PipelineStep.ATTRIBUTE_ANALYSIS,
     PipelineStep.CAPABILITY_ANALYSIS,
 )
 
@@ -289,10 +293,11 @@ class SimicsDeviceStorage:
               "input":  [...],      # PORT node stubs    {node_id, name, docstring}
               "output": [...]       # CONNECT node stubs {node_id, name, docstring}
             },
-            "no_registers":  false, # true when graph confirmed no REGISTER children
-            "no_interfaces": false, # true when graph confirmed no PORT/CONNECT nodes
-            "no_fsms":       false, # true when graph confirmed no FSM banks
-            "no_events":     false  # true when graph confirmed no EVENT nodes
+            "no_registers":   false, # true when graph confirmed no REGISTER children
+            "no_interfaces":  false, # true when graph confirmed no PORT/CONNECT nodes
+            "no_fsms":        false, # true when graph confirmed no FSM banks
+            "no_events":      false, # true when graph confirmed no EVENT nodes
+            "no_attributes":  false  # true when graph confirmed no ATTRIBUTE nodes
           },
 
           "registers": {              # keyed by REGISTER node_id
@@ -420,6 +425,8 @@ class SimicsDeviceStorage:
         self._fsms: Dict[str, Dict[str, Any]] = raw.get("fsms", {})
         # Event analysis results: {node_id: {name, docstring, status, feature, keywords, error_msg, ...}}
         self._events: Dict[str, Dict[str, Any]] = raw.get("events", {})
+        # Attribute analysis results: {node_id: {name, docstring, status, feature, keywords, error_msg, ...}}
+        self._attributes: Dict[str, Dict[str, Any]] = raw.get("attributes", {})
 
     # ------------------------------------------------------------------
     # Storage file path
@@ -489,6 +496,8 @@ class SimicsDeviceStorage:
                         "name": node.get("name", ""),
                         "kind": node.get("kind", ""),
                         "docstring": node.get("docstring", ""),
+                        "file_path": node.get("file_path", ""),
+                        "text": node.get("text", ""),
                         "device_name": self._device_name,
                         "project_id": self._project_id,
                     }
@@ -504,6 +513,8 @@ class SimicsDeviceStorage:
                     fsm_meta[nid] = {
                         "name": fsm.get("name", ""),
                         "docstring": fsm.get("docstring", ""),
+                        "file_path": fsm.get("file_path", ""),
+                        "text": fsm.get("text", ""),
                         "device_name": self._device_name,
                         "project_id": self._project_id,
                     }
@@ -519,12 +530,30 @@ class SimicsDeviceStorage:
                     event_meta[nid] = {
                         "name": event.get("name", ""),
                         "docstring": event.get("docstring", ""),
+                        "file_path": event.get("file_path", ""),
                         "text": event.get("text", ""),
                         "device_name": self._device_name,
                         "project_id": self._project_id,
                     }
             if event_meta:
                 self.upsert_event_pending(set(event_meta.keys()), event_meta)
+
+        # Auto-register ATTRIBUTE nodes as pending — only when "attributes" was provided.
+        if "attributes" in structure:
+            attr_meta: Dict[str, Dict[str, Any]] = {}
+            for attr in structure["attributes"]:
+                nid = attr.get("node_id", "")
+                if nid:
+                    attr_meta[nid] = {
+                        "name": attr.get("name", ""),
+                        "docstring": attr.get("docstring", ""),
+                        "file_path": attr.get("file_path", ""),
+                        "text": attr.get("text", ""),
+                        "device_name": self._device_name,
+                        "project_id": self._project_id,
+                    }
+            if attr_meta:
+                self.upsert_attribute_pending(set(attr_meta.keys()), attr_meta)
 
         # ── Persist the structural inventory ──
         with self._lock:
@@ -556,8 +585,8 @@ class SimicsDeviceStorage:
     def structure_is_populated(self) -> tuple:
         """Return ``(is_ready, missing)`` for the structural inventory.
 
-        ``is_ready`` is ``True`` when all four sections (registers, interfaces,
-        fsms, events) are either populated or confirmed-empty via the
+        ``is_ready`` is ``True`` when all five sections (registers, interfaces,
+        fsms, events, attributes) are either populated or confirmed-empty via the
         corresponding ``no_*`` flag.
 
         ``missing`` is a list of section names that are not yet populated,
@@ -566,10 +595,12 @@ class SimicsDeviceStorage:
 
         Section names in ``missing`` correspond directly to the
         ``refresh_*`` axes of :class:`ExploreSimicsDeviceTool`:
-        ``"registers"``, ``"interfaces"``, ``"fsms"``, ``"events"``.
+        ``"registers"``, ``"interfaces"``, ``"fsms"``, ``"events"``,
+        ``"attributes"``.
 
-        Caches stored before the ``fsms``/``events`` feature was added will
-        include those sections in ``missing``, triggering a fresh query.
+        Caches stored before the ``fsms``/``events``/``attributes`` feature
+        was added will include those sections in ``missing``, triggering a
+        fresh query.
         """
         with self._lock:
             s = self._structure
@@ -580,13 +611,18 @@ class SimicsDeviceStorage:
             # interfaces: key present with data, OR confirmed-empty flag set
             if not (bool(s.get("interfaces")) or bool(s.get("no_interfaces"))):
                 missing.append("interfaces")
-            # fsms/events: key must be present; empty list OK only with no_* flag
+            # fsms/events/attributes: key must be present; empty list OK only with no_* flag
             if not ("fsms" in s and (bool(s.get("fsms")) or bool(s.get("no_fsms")))):
                 missing.append("fsms")
             if not (
                 "events" in s and (bool(s.get("events")) or bool(s.get("no_events")))
             ):
                 missing.append("events")
+            if not (
+                "attributes" in s
+                and (bool(s.get("attributes")) or bool(s.get("no_attributes")))
+            ):
+                missing.append("attributes")
             return (len(missing) == 0, missing)
 
     # =========================================================================
@@ -797,6 +833,11 @@ class SimicsDeviceStorage:
             for rec in self._events.values():
                 if rec.get("status") in (RegStatus.PENDING, StepStatus.PROCESSING):
                     return False
+            if not self._attributes and not self._structure.get("no_attributes", False):
+                return False
+            for rec in self._attributes.values():
+                if rec.get("status") in (RegStatus.PENDING, StepStatus.PROCESSING):
+                    return False
 
             return bool(self._capability_keywords)
 
@@ -965,6 +1006,8 @@ class SimicsDeviceStorage:
                 "name": m.get("name", ""),
                 "kind": m.get("kind", ""),
                 "docstring": m.get("docstring", ""),
+                "file_path": m.get("file_path", ""),
+                "text": m.get("text", ""),
                 "device_name": m.get("device_name", self._device_name),
                 "project_id": m.get("project_id", self._project_id),
                 "status": RegStatus.PENDING,
@@ -1114,6 +1157,8 @@ class SimicsDeviceStorage:
                 "node_id": nid,
                 "name": m.get("name", ""),
                 "docstring": m.get("docstring", ""),
+                "file_path": m.get("file_path", ""),
+                "text": m.get("text", ""),
                 "device_name": m.get("device_name", self._device_name),
                 "project_id": m.get("project_id", self._project_id),
                 "status": FsmStatus.PENDING,
@@ -1262,6 +1307,7 @@ class SimicsDeviceStorage:
                 "node_id": nid,
                 "name": m.get("name", ""),
                 "docstring": m.get("docstring", ""),
+                "file_path": m.get("file_path", ""),
                 "text": m.get("text", ""),
                 "device_name": m.get("device_name", self._device_name),
                 "project_id": m.get("project_id", self._project_id),
@@ -1344,6 +1390,139 @@ class SimicsDeviceStorage:
         return len(recs)
 
     # =========================================================================
+    # Attribute item pipeline  (per-attribute lifecycle tracking)
+    # =========================================================================
+
+    def upsert_attributes(self, data: Dict[str, Dict[str, Any]]) -> None:
+        """Bulk upsert for attribute records."""
+        now = _now_iso()
+        with self._lock:
+            for node_id, fields in data.items():
+                existing = self._attributes.get(node_id, {})
+                record = {**existing, **fields}
+                record.setdefault("node_id", node_id)
+                record.setdefault("created_at", now)
+                record["updated_at"] = now
+                self._attributes[node_id] = record
+            self._dirty = True
+
+    def upsert_attribute_pending(
+        self,
+        node_ids: Set[str],
+        meta: Dict[str, Dict[str, Any]],
+    ) -> None:
+        """Insert new attribute records with status=pending (idempotent)."""
+        to_insert = set(node_ids) - set(self._attributes.keys())
+        if not to_insert:
+            return
+        payload: Dict[str, Dict[str, Any]] = {}
+        for nid in to_insert:
+            m = meta.get(nid, {})
+            payload[nid] = {
+                "node_id": nid,
+                "name": m.get("name", ""),
+                "docstring": m.get("docstring", ""),
+                "file_path": m.get("file_path", ""),
+                "text": m.get("text", ""),
+                "device_name": m.get("device_name", self._device_name),
+                "project_id": m.get("project_id", self._project_id),
+                "status": RegStatus.PENDING,
+                "feature": None,
+                "keywords": [],
+                "error_msg": None,
+            }
+        self.upsert_attributes(payload)
+
+    def mark_attribute_processing(self, node_id: str) -> None:
+        """Transition a single attribute record to status=processing."""
+        self.upsert_attributes({node_id: {"status": RegStatus.PROCESSING}})
+
+    def upsert_attribute_result(
+        self,
+        node_id: str,
+        feature: str,
+        keywords: List[str],
+        code_map: str = "",
+    ) -> None:
+        """Save LLM analysis output and set status=done for *node_id*."""
+        self.upsert_attributes(
+            {
+                node_id: {
+                    "status": RegStatus.DONE,
+                    "feature": feature,
+                    "keywords": keywords,
+                    "code_map": code_map,
+                    "error_msg": None,
+                }
+            }
+        )
+
+    def mark_attribute_failed(self, node_id: str, error_msg: str) -> None:
+        """Set status=failed with an error message for *node_id*."""
+        self.upsert_attributes(
+            {node_id: {"status": RegStatus.FAILED, "error_msg": error_msg}}
+        )
+
+    def get_attributes_by_status(self, status: str) -> Dict[str, Dict[str, Any]]:
+        """Return {node_id: record} for all attribute records with *status*."""
+        with self._lock:
+            return {
+                nid: rec.copy()
+                for nid, rec in self._attributes.items()
+                if rec.get("status") == status
+            }
+
+    def all_attributes(self) -> Dict[str, Dict[str, Any]]:
+        """Return a shallow copy of the full attributes dict."""
+        with self._lock:
+            return {nid: rec.copy() for nid, rec in self._attributes.items()}
+
+    def get_attribute_status_counts(self) -> Dict[str, int]:
+        """Return {status: count, 'all': total} for all attribute records."""
+        counts: Dict[str, int] = {s: 0 for s in ALL_STATUSES}
+        with self._lock:
+            for rec in self._attributes.values():
+                s = rec.get("status", "")
+                if s in counts:
+                    counts[s] += 1
+        counts["all"] = sum(v for k, v in counts.items() if k != "all")
+        return counts
+
+    def reset_attribute_processing(self, all: bool = False) -> int:
+        """Move attribute records back to pending.
+
+        Safe to call after a crash to unblock stuck or errored analyses.
+
+        Parameters
+        ----------
+        all:
+            When ``True``, reset every attribute record to ``pending``
+            regardless of its current status.  When ``False`` (default),
+            only ``processing`` and ``failed`` records are reset.
+
+        Returns
+        -------
+        int
+            Number of records reset.
+        """
+        recs = (
+            self.all_attributes()
+            if all
+            else {
+                **self.get_attributes_by_status(RegStatus.PROCESSING),
+                **self.get_attributes_by_status(RegStatus.FAILED),
+            }
+        )
+        if not recs:
+            return 0
+        with self._lock:
+            for nid in recs:
+                self._attributes.pop(nid, None)
+            self._dirty = True
+        self.upsert_attribute_pending(set(recs.keys()), recs)
+        return len(recs)
+
+    # =========================================================================
     # Persistence
     # =========================================================================
 
@@ -1369,6 +1548,7 @@ class SimicsDeviceStorage:
                 "interfaces": self._interfaces,
                 "events": self._events,
                 "fsms": self._fsms,
+                "attributes": self._attributes,
             }
             _write_json_file(doc, self._path)
             self._dirty = False
@@ -1393,6 +1573,7 @@ class SimicsDeviceStorage:
             self._interfaces = raw.get("interfaces", {})
             self._events = raw.get("events", {})
             self._fsms = raw.get("fsms", {})
+            self._attributes = raw.get("attributes", {})
             self._dirty = False
 
     def clear_registers(self) -> None:
@@ -1507,6 +1688,36 @@ class SimicsDeviceStorage:
             self.remove_capability_keyword_nodes("event")
             self._events = {}
             self._pipeline_flags[PipelineStep.EVENT_ANALYSIS] = StepStatus.NOT_READY
+            self._pipeline_flags[PipelineStep.CAPABILITY_ANALYSIS] = (
+                StepStatus.NOT_READY
+            )
+            self._dirty = True
+
+    def clear_attributes(self) -> None:
+        """Clear all attribute-analysis pipeline records and the structural attributes section.
+
+        Removes every entry from the ``attributes`` analysis dict — statuses,
+        feature descriptions, keywords, and error messages for all ATTRIBUTE
+        nodes.  Also clears the ``attributes`` and ``no_attributes`` keys from
+        the structural inventory so that :meth:`structure_is_populated` returns
+        ``False`` for this section, forcing a fresh graph traversal on the next
+        explore call.
+
+        Also clears ``capabilities`` (final LLM conclusions derived from this data).
+
+        Resets :attr:`PipelineStep.ATTRIBUTE_ANALYSIS` and
+        :attr:`PipelineStep.CAPABILITY_ANALYSIS` flags to
+        ``StepStatus.NOT_READY``.
+
+        Call :meth:`save` afterwards to persist.
+        """
+        with self._lock:
+            self._attributes = {}
+            self._structure.pop("attributes", None)
+            self._structure.pop("no_attributes", None)
+            self.remove_capability_keyword_nodes("attribute")
+            self._attributes = {}
+            self._pipeline_flags[PipelineStep.ATTRIBUTE_ANALYSIS] = StepStatus.NOT_READY
             self._pipeline_flags[PipelineStep.CAPABILITY_ANALYSIS] = (
                 StepStatus.NOT_READY
             )

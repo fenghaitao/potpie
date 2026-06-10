@@ -1,7 +1,8 @@
 """list_simics_device_feature.py — Unified listing of Simics DML device analysis results.
 
-Consolidates the five per-feature list tools into one entry point:
+Consolidates the six per-feature list tools into one entry point:
 
+  * ``attribute`` — ATTRIBUTE node feature descriptions + keywords
   * ``register``  — register side-effects (write/read) + capability keywords
   * ``event``     — Simics time-event feature descriptions + keywords
   * ``fsm``       — FSM state diagrams (Mermaid), feature text, states + keywords
@@ -9,7 +10,7 @@ Consolidates the five per-feature list tools into one entry point:
   * ``keyword``   — keyword-only feature and capability summaries
 
 Multiple features can be requested at once by joining with ``+``, e.g.
-``feature="register+event"`` or ``feature="all"`` (all five).
+``feature="register+event"`` or ``feature="all"`` (all six).
 
 Each feature section is fetched from device storage; if the corresponding
 analysis pipeline has not been run yet, it is triggered automatically before
@@ -27,6 +28,23 @@ When **multiple** features are requested the per-feature data lives under a
       "device_name":  "<resolved device name>",
       "project_id":   "<project uuid>",
       "features": {
+        "attribute": {
+          "cached": true,
+          "generated": false,
+          "total_attributes": <int>,
+          "done":  <int>,
+          "failed": <int>,
+          "status_counts": {...},
+          "attributes": [
+            {
+              "node_id":  "<neo4j node id>",
+              "name":     "<attribute name>",
+              "feature":  "<hardware/config description>",
+              "keywords": ["...", ...]
+            },
+            ...
+          ]
+        },
         "register": {
           "cached": true,
           "generated": false,
@@ -142,7 +160,7 @@ logger = setup_logger(__name__)
 # Constants
 # ---------------------------------------------------------------------------
 
-_VALID_FEATURES = frozenset({"register", "event", "fsm", "interface", "keyword"})
+_VALID_FEATURES = frozenset({"attribute", "register", "event", "fsm", "interface", "keyword"})
 
 # ---------------------------------------------------------------------------
 # Tool description
@@ -152,6 +170,8 @@ _TOOL_DESCRIPTION = """\
 List hardware analysis results for a Simics DML device.
 
 Use the ``feature`` parameter to choose what to return:
+  - "attribute" — per-attribute feature descriptions and capability keywords
+                  (configuration params, checkpoint state, pseudo attributes)
   - "register"  — per-register write/read side-effects and capability keywords,
                   grouped by bank
   - "event"     — per-event feature descriptions and capability keywords
@@ -161,7 +181,7 @@ Use the ``feature`` parameter to choose what to return:
                   capability keywords
   - "keyword"   — device-level capability keyword map derived from register
                   side-effect analysis
-  - Combine with "+" e.g. "register+event+fsm" or use "all" for all five.
+  - Combine with "+" e.g. "register+event+fsm" or use "all" for all six.
 
 If the requested analysis pipeline has not been run yet for the device,
 the tool triggers it automatically before returning results.
@@ -187,9 +207,9 @@ class ListSimicsDeviceFeatureInput(BaseModel):
     feature: str = Field(
         default="all",
         description=(
-            'Which feature(s) to return.  One of "register", "event", "fsm", '
+            'Which feature(s) to return.  One of "attribute", "register", "event", "fsm", '
             '"interface", "keyword", a "+" joined combination such as "register+event", '
-            'or "all" for all five.'
+            'or "all" for all six.'
         ),
     )
 
@@ -213,6 +233,58 @@ class ListSimicsDeviceFeatureInput(BaseModel):
 # ---------------------------------------------------------------------------
 # Per-feature output formatters (aligned with device_storage record shapes)
 # ---------------------------------------------------------------------------
+
+
+def _build_attribute_section(storage) -> Dict[str, Any]:
+    """Build the 'attribute' feature dict from device storage.
+
+    Storage record shape (attributes dict, keyed by node_id)::
+
+        {
+          "node_id":     "...",
+          "name":        "<attribute name>",
+          "docstring":   "...",
+          "device_name": "...",
+          "project_id":  "...",
+          "status":      "done",
+          "feature":     "<LLM description>",
+          "keywords":    ["watchdog-timeout-config", ...],
+          "error_msg":   null
+        }
+    """
+    all_items = storage.all_attributes()
+    counts: Dict[str, int] = {
+        RegStatus.PENDING: 0,
+        RegStatus.PROCESSING: 0,
+        RegStatus.DONE: 0,
+        RegStatus.FAILED: 0,
+    }
+    for rec in all_items.values():
+        s = rec.get("status", RegStatus.PENDING)
+        if s in counts:
+            counts[s] += 1
+
+    done_items = storage.get_attributes_by_status(RegStatus.DONE)
+    attributes_out: List[Dict[str, Any]] = sorted(
+        [
+            {
+                "node_id": rec.get("node_id", nid),
+                "name": rec.get("name", ""),
+                "feature": rec.get("feature") or "",
+                "keywords": rec.get("keywords") or [],
+            }
+            for nid, rec in done_items.items()
+        ],
+        key=lambda x: x["name"],
+    )
+    structure = storage.get_structure()
+    return {
+        "total_attributes": len(structure.get("attributes", [])),
+        "done": counts[RegStatus.DONE],
+        "failed": counts[RegStatus.FAILED],
+        "status_counts": counts,
+        "attributes": attributes_out,
+    }
 
 
 def _build_register_section(storage) -> Dict[str, Any]:
@@ -454,6 +526,25 @@ def _build_interface_section(storage) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 _FEATURE_DISPATCH: Dict[str, Dict[str, Any]] = {
+    "attribute": {
+        "step": PipelineStep.ATTRIBUTE_ANALYSIS,
+        "analyser_mod": "app.modules.intelligence.tools.simics_device_tools.analyze_attribute_tool",
+        "analyser_cls": "AnalyzeAttributeTool",
+        "builder": _build_attribute_section,
+        "no_flag": "no_attributes",
+        "empty_result": {
+            "total_attributes": 0,
+            "done": 0,
+            "failed": 0,
+            "status_counts": {
+                FsmStatus.PENDING: 0,
+                FsmStatus.PROCESSING: 0,
+                FsmStatus.DONE: 0,
+                FsmStatus.FAILED: 0,
+            },
+            "attributes": [],
+        },
+    },
     "register": {
         "step": PipelineStep.REGISTER_ANALYSIS,
         "analyser_mod": "app.modules.intelligence.tools.simics_device_tools.analyze_register_side_effect_tool",

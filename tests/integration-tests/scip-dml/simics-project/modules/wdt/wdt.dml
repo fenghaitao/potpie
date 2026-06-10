@@ -15,7 +15,6 @@ import "simics/devs/signal.dml";
 // USER-TODO: add configuration attributes here, if needed.
 
 // Session variables for timer state management
-saved uint32 counter_value;         // Current counter value
 saved cycles_t last_update_time;    // Last time counter was updated
 saved bool interrupt_pending;       // Raw interrupt status
 saved bool reset_pending;           // Reset signal status
@@ -33,9 +32,9 @@ event timeout_event is simple_cycle_event {
             // First timeout - generate interrupt
             interrupt_pending = true;
             update_interrupt_signal();
-            
+
             // Reload counter and reschedule
-            counter_value = WatchdogRegisters.WDOGLOAD.val;
+            counter_value.set_value(WatchdogRegisters.WDOGLOAD.val);
             last_update_time = SIM_cycle_count(dev.obj);
             schedule_timeout();
         } else {
@@ -44,9 +43,9 @@ event timeout_event is simple_cycle_event {
                 reset_pending = true;
                 update_reset_signal();
             }
-            
+
             // Continue reloading and counting
-            counter_value = WatchdogRegisters.WDOGLOAD.val;
+            counter_value.set_value(WatchdogRegisters.WDOGLOAD.val);
             last_update_time = SIM_cycle_count(dev.obj);
             schedule_timeout();
         }
@@ -59,6 +58,43 @@ method is_device_locked() -> (bool) {
 }
 
 // Helper method to get clock divider value
+attribute counter_value is (uint64_attr) {
+    param init_val = 0xFFFFFFFF;
+    method reset() {
+        this.val = init_val;
+    }
+
+    // Helper method to calculate current counter value (lazy evaluation)
+    method curr_value() -> (uint32) {
+        if (WatchdogRegisters.WDOGCONTROL.INTEN.val == 0 || !wclk_en_state) {
+            return this.val; // Timer not running
+        }
+
+        local cycles_t now = SIM_cycle_count(dev.obj);
+        local cycles_t elapsed = now - this.val;
+        local uint64 divider = get_divider();
+        local uint64 decrements = elapsed / divider;
+
+        if (decrements >= this.val) {
+            return 0; // Counter has reached zero
+        }
+
+        return cast(this.val - decrements, uint32);
+    }
+
+    method refresh() {
+        this.val = curr_value(); // Update to current value based on elapsed time
+    }
+
+    method set_value(uint64 new_val) {
+        this.val = new_val;
+    }
+
+    method get_value() -> (uint64) {
+        return this.val;
+    }
+}
+
 method get_divider() -> (uint64) {
     local uint64 step = WatchdogRegisters.WDOGCONTROL.STEP_VALUE.val;
     if (step == 0) return 1;
@@ -74,10 +110,11 @@ method schedule_timeout() {
     if (timeout_event.posted()) {
         timeout_event.remove();
     }
-    
-    if (WatchdogRegisters.WDOGCONTROL.INTEN.val == 1 && wclk_en_state && counter_value > 0) {
+
+    local uint64 last_wdt_count = counter_value.get_value();
+    if (WatchdogRegisters.WDOGCONTROL.INTEN.val == 1 && wclk_en_state && last_wdt_count > 0) {
         local uint64 divider = get_divider();
-        local cycles_t cycles_to_zero = counter_value * divider;
+        local cycles_t cycles_to_zero = last_wdt_count * divider;
         timeout_event.post(cycles_to_zero);
     }
 }
@@ -86,12 +123,12 @@ method schedule_timeout() {
 method update_interrupt_signal() {
     local bool inten = WatchdogRegisters.WDOGCONTROL.INTEN.val == 1;
     local bool should_assert = interrupt_pending && inten;
-    
+
     // Check if in test mode
     if (WatchdogRegisters.WDOGITCR.INT_TEST_MODE_ENABLE.val == 1) {
         return; // Don't update in test mode - WDOGITOP controls signals
     }
-    
+
     // Only change signal if state changes
     if (should_assert && !interrupt_signal_high) {
         wdogint.signal_raise();
@@ -108,7 +145,7 @@ method update_reset_signal() {
     if (WatchdogRegisters.WDOGITCR.INT_TEST_MODE_ENABLE.val == 1) {
         return; // Don't update in test mode - WDOGITOP controls signals
     }
-    
+
     // Only change signal if state changes
     if (reset_pending && !reset_signal_high) {
         wdogres.signal_raise();
@@ -119,23 +156,6 @@ method update_reset_signal() {
     }
 }
 
-// Helper method to calculate current counter value (lazy evaluation)
-method get_current_counter() -> (uint32) {
-    if (WatchdogRegisters.WDOGCONTROL.INTEN.val == 0 || !wclk_en_state) {
-        return counter_value; // Timer not running
-    }
-    
-    local cycles_t now = SIM_cycle_count(dev.obj);
-    local cycles_t elapsed = now - last_update_time;
-    local uint64 divider = get_divider();
-    local uint64 decrements = elapsed / divider;
-    
-    if (decrements >= counter_value) {
-        return 0; // Counter has reached zero
-    }
-    
-    return cast(counter_value - decrements, uint32);
-}
 
 // Basic bank declaration is in wdt-registers.dml,
 // here is the register implementation with side-effects.
@@ -146,10 +166,10 @@ bank WatchdogRegisters is WatchdogRegisters_temp {
             if (is_device_locked()) {
                 return; // Ignore write if locked
             }
-            
+
             // Call default write behavior first
             default(val, enabled_bytes, aux);
-            
+
             // Update load value - will be used on next reload
             // Note: Does not immediately reload counter unless INTEN transitions 0→1
         }
@@ -162,7 +182,7 @@ bank WatchdogRegisters is WatchdogRegisters_temp {
     register WDOGVALUE {
         method read_register(uint64 enabled_bytes, void *aux) -> (uint64) {
             // Use lazy evaluation to calculate current counter value
-            return get_current_counter();
+            return counter_value.curr_value();
         }
     }
     register WDOGCONTROL {
@@ -171,31 +191,31 @@ bank WatchdogRegisters is WatchdogRegisters_temp {
             if (is_device_locked()) {
                 return; // Ignore write if locked
             }
-            
+
             // Save old INTEN value and capture current counter BEFORE updating register
             local uint64 old_inten = this.INTEN.val;
             local uint32 current_counter = 0;
             if (old_inten == 1) {
                 // Timer is currently running, capture current counter value
-                current_counter = get_current_counter();
+                current_counter = counter_value.curr_value();
             }
-            
+
             // Call default write behavior
             default(val, enabled_bytes, aux);
-            
+
             // Check for INTEN transitions
             local uint64 new_inten = this.INTEN.val;
             if (old_inten == 0 && new_inten == 1) {
                 // Reload counter from WDOGLOAD
-                counter_value = WatchdogRegisters.WDOGLOAD.val;
+                counter_value.set_value(WatchdogRegisters.WDOGLOAD.val);
                 last_update_time = SIM_cycle_count(dev.obj);
                 first_enable = false;
-                
+
                 // Schedule timeout event
                 schedule_timeout();
             } else if (old_inten == 1 && new_inten == 0) {
                 // Timer disabled - freeze counter at current value
-                counter_value = current_counter;
+                counter_value.set_value(current_counter);
                 last_update_time = SIM_cycle_count(dev.obj);
                 // Cancel event
                 if (timeout_event.posted()) {
@@ -204,11 +224,11 @@ bank WatchdogRegisters is WatchdogRegisters_temp {
             } else if (new_inten == 1) {
                 // INTEN still 1 but divider might have changed
                 // Update counter value to current, then reschedule
-                counter_value = current_counter;
+                counter_value.set_value(current_counter);
                 last_update_time = SIM_cycle_count(dev.obj);
                 schedule_timeout();
             }
-            
+
             // Update interrupt signal (INTEN might have changed)
             update_interrupt_signal();
         }
@@ -224,17 +244,17 @@ bank WatchdogRegisters is WatchdogRegisters_temp {
             if (is_device_locked()) {
                 return; // Ignore write if locked
             }
-            
+
             // Clear interrupt pending flag
             interrupt_pending = false;
-            
+
             // Lower interrupt signal
             update_interrupt_signal();
-            
+
             // Reload counter from WDOGLOAD
-            counter_value = WatchdogRegisters.WDOGLOAD.val;
+            counter_value.set_value(WatchdogRegisters.WDOGLOAD.val);
             last_update_time = SIM_cycle_count(dev.obj);
-            
+
             // Reschedule timer event
             schedule_timeout();
         }
@@ -274,10 +294,10 @@ bank WatchdogRegisters is WatchdogRegisters_temp {
             if (is_device_locked()) {
                 return; // Ignore write if locked
             }
-            
+
             // Call default write behavior first
             default(val, enabled_bytes, aux);
-            
+
             // If exiting test mode, restore normal signal states
             if (this.INT_TEST_MODE_ENABLE.val == 0) {
                 update_interrupt_signal();
@@ -296,13 +316,13 @@ bank WatchdogRegisters is WatchdogRegisters_temp {
             if (is_device_locked()) {
                 return; // Ignore write if locked
             }
-            
+
             // Only have effect in test mode
             if (WatchdogRegisters.WDOGITCR.INT_TEST_MODE_ENABLE.val == 1) {
                 // Directly control output signals with state tracking
                 local bool wdogint_val = ((val >> 1) & 1) != 0;
                 local bool wdogres_val = (val & 1) != 0;
-                
+
                 // Update interrupt signal
                 if (wdogint_val && !interrupt_signal_high) {
                     wdogint.signal_raise();
@@ -311,7 +331,7 @@ bank WatchdogRegisters is WatchdogRegisters_temp {
                     wdogint.signal_lower();
                     interrupt_signal_high = false;
                 }
-                
+
                 // Update reset signal
                 if (wdogres_val && !reset_signal_high) {
                     wdogres.signal_raise();
@@ -439,7 +459,7 @@ port wclk_en {
             wclk_en_state = true;
             // If timer is enabled, reschedule event
             if (WatchdogRegisters.WDOGCONTROL.INTEN.val == 1) {
-                counter_value = get_current_counter();
+                counter_value.refresh();
                 last_update_time = SIM_cycle_count(dev.obj);
                 schedule_timeout();
             }
@@ -548,20 +568,20 @@ method perform_reset() {
     if (timeout_event.posted()) {
         timeout_event.remove();
     }
-    
+
     // Reset all state variables
-    counter_value = 0xFFFFFFFF;
+    counter_value.reset();
     last_update_time = 0;
     interrupt_pending = false;
     reset_pending = false;
     is_locked = false; // Device starts unlocked
     first_enable = true;
-    
+
     // Reset all registers to their default values
     WatchdogRegisters.WDOGLOAD.val = 0xFFFFFFFF;
     WatchdogRegisters.WDOGCONTROL.val = 0x0;
     WatchdogRegisters.WDOGITCR.val = 0x0;
-    
+
     // Lower all output signals
     wdogint.signal_lower();
     wdogres.signal_lower();
@@ -570,7 +590,7 @@ method perform_reset() {
 // Initialization
 method init() {
     // Initialize state variables
-    counter_value = 0xFFFFFFFF;
+    counter_value.reset();
     last_update_time = 0;
     interrupt_pending = false;
     reset_pending = false;

@@ -2,8 +2,9 @@
 
 Pipeline
 --------
-  Step 0  Prerequisite — ensure register side-effect analysis has run
-          (capability_keywords must be populated in device storage).
+  Step 0  Prerequisite — ensure register, interface, FSM, event, and attribute
+          analyses have run (capability_keywords must be populated in device
+          storage).
 
   Step 1  Categorise keywords → capability domains
           An LLM groups the flat keyword list from ``capability_keywords`` into
@@ -103,10 +104,13 @@ _MAX_CHUNKS_PER_DOMAIN: int = 20  # cap on MAP chunks per domain — bounds tota
 # Combined with chunk_tokens this yields the per-domain
 # token budget that gates KG-node admission.
 _CATEGORISE_KW_TOKEN_BUDGET: int = (
-    10_000  # max tokens for keyword list per categorisation LLM call
+      20_000  # max tokens for keyword list per categorisation LLM call
 )
-# (GPT-4o has 128K context; output re-emits all keywords
-# at ~1.2× cost, so 10K leaves >100K headroom)
+# The categorise call returns keyword INDICES, not the keyword strings, so the
+# output is ~5x smaller than the input and no longer the binding constraint.
+# That lets the input budget be large enough to categorise most devices in a
+# single call (avoiding cross-batch domain fragmentation) while the index-only
+# output stays well under the model's output cap (_LLM_MAX_OUTPUT_TOKENS).
 _PARTIAL_FIELD_MAX_TOKENS: int = (
     800  # max tokens per field per partial in REDUCE prompt
 )
@@ -153,9 +157,11 @@ capability description containing:
   2. Hardware–software interaction (registers, FSM, interface signals, working flows)
   3. Code-map (related source file paths)
 
-Prerequisite: register side-effect analysis (analyze_register_side_effect tool)
-and interface analysis (analyze_interface tool) should have been run first so
-that capability_keywords are populated from both register and interface nodes.
+Prerequisite: register side-effect analysis (analyze_register_side_effect tool),
+interface analysis (analyze_interface tool), FSM analysis (analyze_fsm tool),
+event analysis (analyze_event tool), and attribute analysis (analyze_attribute
+tool) should have been run first so that capability_keywords are populated from
+register, interface, event, and attribute nodes.
 
 :param project_id:    string — Potpie project UUID.
 :param device_name:   string — DML device name (case-insensitive partial match).
@@ -239,58 +245,27 @@ def _chunk_nodes(
 
 
 def _categorise_prompt(device_name: str, keywords: List[str]) -> str:
-    kw_list = "\n".join(f"  - {kw}" for kw in sorted(keywords))
-    max_domains = max(3, len(keywords) // 6)
+    # Render each keyword with its index in the sorted list.  The model returns
+    # indices (not keyword strings) so the response is ~5x smaller — see
+    # _run_batch for the index → keyword mapping (it rebuilds the same sorted list).
+    sorted_kws = sorted(keywords)
+    kw_list = "\n".join(f"  [{i}] {kw}" for i, kw in enumerate(sorted_kws))
+    max_domains = max(3, len(keywords) // 20)
+    last_idx = len(sorted_kws) - 1
     return f"""\
 You are a hardware architecture analyst specialising in Simics DML device models.
 
 DEVICE: {device_name}
 
-CAPABILITY KEYWORDS (extracted from analysis of register side-effect, interface, FSM and event simulation objects that simulate the device features):
+CAPABILITY KEYWORDS (extracted from register, interface, FSM, event, and attribute analyses).
+Each keyword is prefixed with its index in square brackets:
 {kw_list}
 
-KEYWORD SOURCES
----------------
-Keywords are contributed by four complementary analyses.  Each keyword maps to
-one or more source nodes tagged with a type that identifies which analysis
-produced it:
-
-  • Register analysis  (type="register")
-    Keywords reflect hardware register side-effects: read/write callbacks,
-    FSM-trigger bits, counter/timer reload logic, interrupt enable/status/clear
-    bits, lock/unlock sequences, and DMA control fields.
-
-  • Interface analysis (type="port" or "connect")
-    Keywords reflect Simics port/connect interface objects that model the
-    physical connections between this device and other devices or buses
-    (primary bus or sideband bus):
-      - PORT nodes  = input endpoints — another device or bus connects to this
-        device's port to deliver stimuli.  The port implements a Simics
-        interface (e.g. signal, io_memory, ethernet_common) so the connecting
-        object can call its methods (e.g. a reset controller driving this
-        device's reset port, a bus issuing io_memory transactions to this
-        device's bus port).
-      - CONNECT nodes = output endpoints — this device holds a reference to a
-        port on another device or bus and calls its interface methods to deliver
-        output stimuli (e.g. an interrupt CONNECT connected to an interrupt-
-        controller's signal port, a DMA-request CONNECT driving a DMA
-        controller's port, a reset CONNECT asserting a downstream device's
-        reset port).
-    Interface keywords describe the connection type and signal role of each
-    endpoint (e.g. "interrupt-output", "reset-input", "io-memory-slave",
-    "dma-request-output", "clock-input").
-
-  • FSM analysis      (type="fsm")
-    Keywords reflect finite-state machines that model hardware state-machine
-    behaviour: state names, event/trigger names, transition conditions, and
-    the hardware feature the FSM implements (e.g. two-stage timeout, power
-    sequencing, protocol handshake).
-
-  • Event analysis    (type="event")
-    Keywords reflect Simics scheduled events (after-handlers, periodic device
-    events, retriggerable one-shots): what posts the event, the delay formula,
-    what the callback does (signal assertion, counter reload, FSM trigger), and
-    what cancels it.
+NOTE: Keywords originate from five analyses — register side-effects, port/connect
+interface endpoints, FSM state machines, scheduled events, and DML attributes.
+Interface-role keywords (e.g. "interrupt-output", "reset-input", "io-memory-slave")
+describe connection endpoints and must be merged into the owning hardware feature
+domain, NOT placed in a standalone interface/port/connect domain.
 
 TASK
 ----
@@ -307,7 +282,7 @@ Guidelines:
   features just to reduce the count, and never split a cohesive feature just to add
   domains. The number of domains must reflect the hardware's actual feature partitioning.
 - DOMAIN COUNT CAP: with {len(keywords)} keywords in this batch, produce at most
-  {max_domains} domains (= max(3, N // 6)).  If the hardware genuinely has fewer
+  {max_domains} domains (= max(3, N // 20)).  If the hardware genuinely has fewer
   distinct features, use fewer — never inflate the count to reach the cap.
 - DO NOT create separate domains for tightly-coupled features. In particular:
     * Interrupt generation (register-side INTEN/INTCLR bits) and the CONNECT node
@@ -343,10 +318,15 @@ Guidelines:
     "dma-channel-control", "uart-transmit-receive", "clock-gating",
     "error-reporting", "power-state-management".
 
-Return the domain grouping using the `domains` field as a JSON object:
+OUTPUT FORMAT
+-------------
+Return ONLY the keyword INDICES (the integers in square brackets), NOT the keyword
+text.  Each index from 0 to {last_idx} must appear in exactly one domain.
+Use the `domains` field as a JSON object mapping each domain name to a list of
+integer indices:
 {{
   "domains": {{
-    "<domain_name>": ["<keyword1>", "<keyword2>", ...],
+    "<domain_name>": [<idx>, <idx>, ...],
     ...
   }}
 }}"""
@@ -410,6 +390,7 @@ def _resolve_code_map(
     interface_analyses_by_id: Optional[Dict[str, Dict[str, Any]]],
     event_analyses_by_id: Optional[Dict[str, Dict[str, Any]]],
     fsm_analyses_by_id: Optional[Dict[str, Dict[str, Any]]],
+    attribute_analyses_by_id: Optional[Dict[str, Dict[str, Any]]],
     kg_fetched_by_id: Dict[str, Dict[str, Any]],
 ) -> str:
     """Build a deterministic ``code_map`` file list from device-storage records.
@@ -436,7 +417,7 @@ def _resolve_code_map(
     def _ingest(cm: str, source_type: str) -> None:
         # Fix literal \n escapes present in some stored code_map text.
         cm = cm.replace("\\n", "\n")
-        type_score = {"register": 4, "fsm": 4, "event": 3, "interface": 2}.get(
+        type_score = {"register": 4, "fsm": 4, "event": 3, "attribute": 3, "interface": 2}.get(
             source_type, 1
         )
         for raw_line in cm.splitlines():
@@ -478,6 +459,11 @@ def _resolve_code_map(
             cm = (fsm_analyses_by_id[nid].get("code_map") or "").strip()
             if cm:
                 _ingest(cm, "fsm")
+                ingested = True
+        if attribute_analyses_by_id and nid in attribute_analyses_by_id:
+            cm = (attribute_analyses_by_id[nid].get("code_map") or "").strip()
+            if cm:
+                _ingest(cm, "attribute")
                 ingested = True
         # KG-fetched: register a bare Defines entry with the file_path.
         if not ingested and nid in kg_fetched_by_id:
@@ -522,6 +508,7 @@ def _render_nodes_with_context(
     register_analyses_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
     interface_analyses_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
     event_analyses_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+    attribute_analyses_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[str, bool]:
     """Render nodes as a JSON-like list where each entry embeds its pre-analysed context inline.
 
@@ -587,6 +574,19 @@ def _render_nodes_with_context(
             if len(feature) > _CONTEXT_PROSE_MAX_CHARS:
                 feature = feature[:_CONTEXT_PROSE_MAX_CHARS] + " ... [truncated]"
             ctx_lines.append(f"  event: {ename}")
+            if feature:
+                for line in feature.splitlines():
+                    ctx_lines.append(f"    {line}")
+            ctx_lines.append(f"  source_refs: {nid}")
+
+        if attribute_analyses_by_id and nid in attribute_analyses_by_id:
+            rec = attribute_analyses_by_id[nid]
+            aname = (rec.get("name") or "").strip()
+            feature = (rec.get("feature") or "").strip()
+            # Cap attribute feature prose.
+            if len(feature) > _CONTEXT_PROSE_MAX_CHARS:
+                feature = feature[:_CONTEXT_PROSE_MAX_CHARS] + " ... [truncated]"
+            ctx_lines.append(f"  attribute: {aname}")
             if feature:
                 for line in feature.splitlines():
                     ctx_lines.append(f"    {line}")
@@ -1536,7 +1536,7 @@ class AnalyzeCapabilityTool:
             output_type=_analysis_output_type,
             instructions=_analysis_instructions,
             retries=1,
-            output_retries=1,
+            output_retries=0,
             model_settings=_model_settings,
         )
 
@@ -1546,7 +1546,7 @@ class AnalyzeCapabilityTool:
             output_type=_analysis_output_type,
             instructions=_analysis_instructions,
             retries=1,
-            output_retries=1,
+            output_retries=0,
             model_settings=_model_settings,
         )
 
@@ -1555,6 +1555,12 @@ class AnalyzeCapabilityTool:
         # _run_batch parses the JSON manually (same strategy as _repair_llm_output).
         # This avoids UnexpectedModelBehavior caused by ToolOutput tool-call format
         # mismatch (model returns inline JSON, not a tool-call invocation).
+        # output_retries=0: str output always validates — output retries are
+        # pointless and their retry-path can trigger an IndexError in some
+        # pydantic-ai versions when the model returns an empty response.
+        # model_settings: an explicit max_tokens cap (same as the analysis agents)
+        # keeps the echoed-keyword JSON from being truncated into an empty /
+        # text-less completion, which is the trigger for the IndexError above.
         categorise_agent = Agent(
             model=model,
             output_type=str,
@@ -1565,7 +1571,8 @@ class AnalyzeCapabilityTool:
                 "Return ONLY valid JSON — no explanation, no markdown fences."
             ),
             retries=1,
-            output_retries=1,
+            output_retries=0,
+            model_settings=_model_settings,
         )
 
         # Dedicated agent for narrative-field synthesis (how_simulated + working_flow).
@@ -1584,7 +1591,7 @@ class AnalyzeCapabilityTool:
             output_type=_narrative_output_type,
             instructions=_analysis_instructions,
             retries=1,
-            output_retries=1,
+            output_retries=0,
             model_settings=_model_settings,
         )
 
@@ -1669,6 +1676,9 @@ class AnalyzeCapabilityTool:
                 from app.modules.intelligence.tools.simics_device_tools.analyze_event_tool import (
                     AnalyzeEventTool,
                 )
+                from app.modules.intelligence.tools.simics_device_tools.analyze_attribute_tool import (
+                    AnalyzeAttributeTool,
+                )
 
                 logger.info(
                     f"AnalyzeCapabilityTool: refresh_all — re-running full pipeline for '{device_name}'"
@@ -1689,6 +1699,9 @@ class AnalyzeCapabilityTool:
                     project_id=project_id, device_name=device_name, refresh=refresh_all
                 )
                 await AnalyzeEventTool(self.sql_db, self.user_id).arun(
+                    project_id=project_id, device_name=device_name, refresh=refresh_all
+                )
+                await AnalyzeAttributeTool(self.sql_db, self.user_id).arun(
                     project_id=project_id, device_name=device_name, refresh=refresh_all
                 )
                 # Reload from disk to pick up all data written by the sub-analysis tools
@@ -1780,12 +1793,20 @@ class AnalyzeCapabilityTool:
                 if rec.get("status") == FsmStatus.DONE and rec.get("feature")
             }
 
+            # Attributes: only entries with completed analysis (status=done, has feature)
+            attribute_analyses_by_id: Dict[str, Dict[str, Any]] = {
+                nid: rec
+                for nid, rec in storage.all_attributes().items()
+                if rec.get("status") == "done" and rec.get("feature")
+            }
+
             logger.info(
                 f"AnalyzeCapabilityTool: context lookups built — "
                 f"{len(fsm_analyses_by_id)} FSMs, "
                 f"{len(register_analyses_by_id)} registers, "
                 f"{len(interface_analyses_by_id)} interfaces, "
-                f"{len(event_analyses_by_id)} events"
+                f"{len(event_analyses_by_id)} events, "
+                f"{len(attribute_analyses_by_id)} attributes"
             )
 
             # Step 2+3 — analyse each domain in parallel
@@ -1803,6 +1824,7 @@ class AnalyzeCapabilityTool:
                         register_analyses_by_id=register_analyses_by_id,
                         interface_analyses_by_id=interface_analyses_by_id,
                         event_analyses_by_id=event_analyses_by_id,
+                        attribute_analyses_by_id=attribute_analyses_by_id,
                     )
                     for cap_name, kws in domains.items()
                 ],
@@ -1922,13 +1944,19 @@ class AnalyzeCapabilityTool:
 
         async def _run_batch(batch: List[str]) -> Dict[str, List[str]]:
             prompt = _categorise_prompt(device_name, batch)
-            # Always dump prompt when debug is enabled so failures are diagnosable.
+            # The prompt renders keywords as "[i] keyword" over sorted(batch) and
+            # asks the model to return integer indices.  Rebuild the identical
+            # sorted list here so returned indices map back to keyword strings.
+            indexed_kws = sorted(batch)
+
             _dbg_seq = next(_llm_call_counter) if _LLM_DEBUG_ENABLED else -1
-            if _LLM_DEBUG_ENABLED:
-                _dump_llm_call(_dbg_seq, prompt, None)
+            raw_text: str = ""
             try:
                 result = await self._categorise_agent.run(prompt)
-                raw_text: str = result.output
+                if not result:
+                    logger.warning(f"Raw categorise response: {result!r}")
+                raw_text = result.output
+                # Always dump prompt when debug is enabled so failures are diagnosable.
                 if _LLM_DEBUG_ENABLED:
                     _dump_llm_call(_dbg_seq, prompt, raw_text)
                 # Parse JSON manually — robust against markdown fences and preamble.
@@ -1938,6 +1966,9 @@ class AnalyzeCapabilityTool:
                 start = cleaned.find("{")
                 end = cleaned.rfind("}") + 1
                 if start == -1 or end == 0:
+                    logger.warning(
+                        f"AnalyzeCapabilityTool: no JSON object found in categorise response: {cleaned[:300]!r}"
+                    )
                     raise ValueError(
                         f"No JSON object in categorise response: {cleaned[:300]!r}"
                     )
@@ -1948,11 +1979,39 @@ class AnalyzeCapabilityTool:
                     if isinstance(parsed, dict)
                     else parsed
                 )
-                return {
-                    str(k): [str(kw) for kw in v]
-                    for k, v in domains_raw.items()
-                    if isinstance(v, list)
-                }
+                if not isinstance(domains_raw, dict):
+                    logger.warning(
+                        f"AnalyzeCapabilityTool: categorise response is not a JSON object: {type(domains_raw).__name__}"
+                    )
+                    logger.warning(f"Raw categorise response: {raw_text!r}")
+                    raise ValueError(
+                        f"categorise response is not a JSON object: {type(domains_raw).__name__}"
+                    )
+                # Map returned indices → keyword strings.  Tolerate values that are
+                # ints, numeric strings, or (for backward compatibility) the keyword
+                # text itself.  Out-of-range / unrecognised entries are skipped.
+                kw_by_text = {kw: kw for kw in indexed_kws}
+                result_map: Dict[str, List[str]] = {}
+                for domain, members in domains_raw.items():
+                    if not isinstance(members, list):
+                        continue
+                    resolved: List[str] = []
+                    for m in members:
+                        idx: Optional[int] = None
+                        if isinstance(m, bool):
+                            continue
+                        if isinstance(m, int):
+                            idx = m
+                        elif isinstance(m, str) and m.strip().lstrip("-").isdigit():
+                            idx = int(m.strip())
+                        elif isinstance(m, str) and m in kw_by_text:
+                            resolved.append(m)
+                            continue
+                        if idx is not None and 0 <= idx < len(indexed_kws):
+                            resolved.append(indexed_kws[idx])
+                    if resolved:
+                        result_map[str(domain)] = resolved
+                return result_map
             except Exception as exc:
                 last_batch_exc.append(exc)
                 if _LLM_DEBUG_ENABLED:
@@ -1960,7 +2019,8 @@ class AnalyzeCapabilityTool:
                     _dump_llm_call(_dbg_seq, prompt, f"ERROR: {exc!r}\n\n{raw_resp}")
                 logger.warning(
                     f"AnalyzeCapabilityTool: keyword categorisation batch failed ({exc!r}); "
-                    f"skipping batch."
+                    f"skipping batch.",
+                    exc_info=True,
                 )
                 return {}
 
@@ -1977,13 +2037,11 @@ class AnalyzeCapabilityTool:
 
         if not merged:
             last_exc = last_batch_exc[-1] if last_batch_exc else None
-            logger.error(
+            logger.warning(
                 f"AnalyzeCapabilityTool: all {len(batches)} keyword categorisation "
                 f"batch(es) failed for device '{device_name}' "
                 f"(last error: {last_exc!r}). "
-                f"No domains produced — capability analysis cannot proceed."
             )
-            return {}
         return merged
 
     # ------------------------------------------------------------------
@@ -2003,6 +2061,7 @@ class AnalyzeCapabilityTool:
         register_analyses_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
         interface_analyses_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
         event_analyses_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
+        attribute_analyses_by_id: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Produce one capability entry for *capability_name*.
 
@@ -2085,6 +2144,7 @@ class AnalyzeCapabilityTool:
                     or (interface_analyses_by_id and nid in interface_analyses_by_id)
                     or (event_analyses_by_id and nid in event_analyses_by_id)
                     or (fsm_analyses_by_id and nid in fsm_analyses_by_id)
+                    or (attribute_analyses_by_id and nid in attribute_analyses_by_id)
                 )
             )
             # When more than half the seed nodes carry typed context, tighten the budget
@@ -2112,6 +2172,7 @@ class AnalyzeCapabilityTool:
                     register_analyses_by_id,
                     interface_analyses_by_id,
                     event_analyses_by_id,
+                    attribute_analyses_by_id,
                 )
                 kg_extra_text = _render_kg_extra_details([node], kg_fetched_by_id)
                 return _estimate_tokens(single_text + kg_extra_text)
@@ -2137,6 +2198,7 @@ class AnalyzeCapabilityTool:
                     or (interface_analyses_by_id and nid in interface_analyses_by_id)
                     or (event_analyses_by_id and nid in event_analyses_by_id)
                     or (fsm_analyses_by_id and nid in fsm_analyses_by_id)
+                    or (attribute_analyses_by_id and nid in attribute_analyses_by_id)
                 )
 
             # Sort: pre-analysed first (registers > FSMs > events > interfaces), then rest.
@@ -2146,6 +2208,7 @@ class AnalyzeCapabilityTool:
                 "event": 2,
                 "connect": 3,
                 "port": 4,
+                "attribute": 5,
             }
 
             def _seed_sort_key(node: Dict[str, Any]) -> tuple:
@@ -2253,6 +2316,7 @@ class AnalyzeCapabilityTool:
                     register_analyses_by_id,
                     interface_analyses_by_id,
                     event_analyses_by_id,
+                    attribute_analyses_by_id,
                 )
                 _nt += _render_kg_extra_details(chunk, kg_fetched_by_id)
                 if total_chunks == 1:
@@ -2291,6 +2355,7 @@ class AnalyzeCapabilityTool:
                     register_analyses_by_id,
                     interface_analyses_by_id,
                     event_analyses_by_id,
+                    attribute_analyses_by_id,
                 )
                 nodes_text += _render_kg_extra_details(chunks[0], kg_fetched_by_id)
                 prompt = _single_chunk_prompt(
@@ -2320,6 +2385,7 @@ class AnalyzeCapabilityTool:
                             register_analyses_by_id,
                             interface_analyses_by_id,
                             event_analyses_by_id,
+                            attribute_analyses_by_id,
                         )
                         _nt += _render_kg_extra_details(chunk, kg_fetched_by_id)
                         _map_tasks.append(
@@ -2394,6 +2460,7 @@ class AnalyzeCapabilityTool:
                             register_analyses_by_id,
                             interface_analyses_by_id,
                             event_analyses_by_id,
+                            attribute_analyses_by_id,
                         )
                         _nt_r += _render_kg_extra_details(chunk, kg_fetched_by_id)
                         repair_tasks.append(
@@ -2490,6 +2557,7 @@ class AnalyzeCapabilityTool:
                 interface_analyses_by_id=interface_analyses_by_id,
                 event_analyses_by_id=event_analyses_by_id,
                 fsm_analyses_by_id=fsm_analyses_by_id,
+                attribute_analyses_by_id=attribute_analyses_by_id,
                 kg_fetched_by_id=kg_fetched_by_id,
             )
             # If no cited ids resolved (e.g., single-chunk with no source_refs in
@@ -2503,6 +2571,7 @@ class AnalyzeCapabilityTool:
                     interface_analyses_by_id=interface_analyses_by_id,
                     event_analyses_by_id=event_analyses_by_id,
                     fsm_analyses_by_id=fsm_analyses_by_id,
+                    attribute_analyses_by_id=attribute_analyses_by_id,
                     kg_fetched_by_id=kg_fetched_by_id,
                 )
             analysis_output.code_map = resolved_code_map
@@ -3018,18 +3087,23 @@ def _dump_llm_call(seq: int, prompt: str, output: Any) -> None:
         debug_dir = Path(_LLM_DEBUG_DIR)
         debug_dir.mkdir(parents=True, exist_ok=True)
         prefix = f"{seq:04d}"
-        (debug_dir / f"{prefix}_prompt.txt").write_text(prompt, encoding="utf-8")
-        try:
-            response_text = json.dumps(
-                output.model_dump() if hasattr(output, "model_dump") else output,
-                indent=2,
-                ensure_ascii=False,
-            )
-        except Exception:
-            response_text = str(output)
-        (debug_dir / f"{prefix}_response.json").write_text(
-            response_text, encoding="utf-8"
-        )
+        if prompt:
+            (debug_dir / f"{prefix}_prompt.txt").write_text(prompt, encoding="utf-8")
+        if output is not None:
+            try:
+                response_text = json.dumps(
+                    output.model_dump() if hasattr(output, "model_dump") else output,
+                    indent=2,
+                    ensure_ascii=False,
+                )
+                (debug_dir / f"{prefix}_response.json").write_text(
+                    response_text, encoding="utf-8"
+                )
+            except Exception:
+                response_text = str(output)
+                (debug_dir / f"{prefix}_response.txt").write_text(
+                    response_text, encoding="utf-8"
+                )
     except Exception as exc:
         logger.debug(f"_dump_llm_call: failed to write debug files: {exc}")
 
