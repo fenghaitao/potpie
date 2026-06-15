@@ -40,6 +40,10 @@ lightrag_storage/
 /coverage
 /tests/integration-tests/scip_dml/simics-project/
 !/tests/integration-tests/scip_dml/simics-project/modules/
+/tests/integration-tests/scip-dml/simics-project/
+!/tests/integration-tests/scip-dml/simics-project/dlsconfig.mk
+!/tests/integration-tests/scip-dml/simics-project/.potpieallowed.json
+!/tests/integration-tests/scip-dml/simics-project/modules/
 
 # next.js
 /.next/

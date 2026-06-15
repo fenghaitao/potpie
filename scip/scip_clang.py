@@ -44,6 +44,7 @@ class SymbolLocation:
     line: int
     end_line: int = 0
     kind: str = "unknown"
+    text: str = ""  # Optional: source code text for this symbol occurrence (not populated by default)
 
 
 @dataclass
@@ -54,7 +55,7 @@ class Relationship:
     target: str
     line: int = 0
     end_line: int = 0
-
+    text: str = ""  # Optional: source code text for this relationship occurrence (not populated by default)
 
 @dataclass
 class DocumentRecord:
@@ -313,6 +314,10 @@ def build_document_records(index: scip_pb2.Index, debug: bool = False) -> Dict[s
     seen_symbols: Dict[str, Tuple[str, List[str], str]] = {}  # ident -> (kind, extends, file)
     pending_imports: Dict[str, set] = {}
 
+    project_root = index.metadata.project_root
+    if project_root.startswith("file://"):
+        project_root = project_root[len("file://"):]
+
     # First pass: collect all symbol definitions and their metadata
     for doc in index.documents:
         for sym in doc.symbols:
@@ -333,6 +338,9 @@ def build_document_records(index: scip_pb2.Index, debug: bool = False) -> Dict[s
     # Second pass: build document records with definitions and references
     for doc in index.documents:
         record = DocumentRecord(relative_path=doc.relative_path)
+        with open(os.path.join(project_root, doc.relative_path), "r", encoding="utf-8", errors="ignore") as f:
+            codes = f.read().splitlines()
+
         sorted_occs = sorted(
             doc.occurrences,
             key=lambda o: (
@@ -343,6 +351,7 @@ def build_document_records(index: scip_pb2.Index, debug: bool = False) -> Dict[s
         )
 
         pending_imports[doc.relative_path] = set()
+        last_def: Optional[SymbolLocation] = None  # reset per document (O(1) function tracking)
         for occ in sorted_occs:
             if occ.symbol.startswith("local "):
                 continue
@@ -363,8 +372,10 @@ def build_document_records(index: scip_pb2.Index, debug: bool = False) -> Dict[s
                     line=start_line,
                     end_line=end_line,
                     kind=loc_type,
+                    text="\n".join(codes[start_line:end_line + 1]) if start_line >=0 and end_line >= start_line else "",
                 )
                 record.definitions.append(loc)
+                last_def = loc
 
                 # Add CONTAINS relationship for nested symbols (method in class)
                 # If ident has a dot, the parent is everything before the last dot
@@ -402,7 +413,6 @@ def build_document_records(index: scip_pb2.Index, debug: bool = False) -> Dict[s
                     pending_imports[doc.relative_path].add(seen_symbols[ident][2])
             else:
                 # Reference (function call, type usage, etc.)
-                last_def = record.definitions[-1] if record.definitions else None
                 if loc_type == "function" and last_def and last_def.kind == "function":
                     record.references.append(
                         Relationship(
@@ -411,6 +421,7 @@ def build_document_records(index: scip_pb2.Index, debug: bool = False) -> Dict[s
                             kind="function_call",
                             line=start_line,
                             end_line=end_line,
+                            text="\n".join(codes[start_line:end_line + 1]) if start_line >=0 and end_line >= start_line else "",
                         )
                     )
 
@@ -428,6 +439,7 @@ def build_document_records(index: scip_pb2.Index, debug: bool = False) -> Dict[s
                         kind="imports",
                         line=0,
                         end_line=0,
+                        text="",
                     )
                 )
 

@@ -53,7 +53,7 @@ class CodeGraphService:
     def close(self):
         self.driver.close()
 
-    def create_and_store_graph(self, repo_dir, project_id, user_id):
+    async def create_and_store_graph(self, repo_dir, project_id, user_id):
         graph_start_time = time.time()
         # Ensure repo_dir is a string and absolute path
         repo_dir = str(Path(repo_dir).resolve())
@@ -84,7 +84,7 @@ class CodeGraphService:
             f"[GRAPH GENERATION] Step 2/4: Parsing repository structure",
             project_id=project_id,
         )
-        nx_graph = self.repo_map.create_graph(repo_dir)
+        nx_graph = await self.repo_map.create_graph(repo_dir)
         parse_time = time.time() - parse_start
         node_count = nx_graph.number_of_nodes()
         relationship_count = nx_graph.number_of_edges()

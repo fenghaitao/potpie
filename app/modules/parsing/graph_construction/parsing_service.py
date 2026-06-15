@@ -512,7 +512,7 @@ class ParsingService:
                     db,
                 )
 
-                service.create_and_store_graph(extracted_dir, project_id, user_id)
+                await service.create_and_store_graph(extracted_dir, project_id, user_id)
                 graph_gen_time = time.time() - graph_gen_start
                 logger.info(
                     f"[PARSING] Graph generation completed in {graph_gen_time:.2f}s",

@@ -13,6 +13,7 @@ All tests are fully isolated: no database, Redis, or Neo4j required.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 import types
@@ -236,7 +237,7 @@ def _run_create_graph(
         patch("os.walk", side_effect=fake_walk),
         patch(_IGNORE_SPEC_PATH, return_value=None),
     ):
-        return rm.create_graph(repo_dir)
+        return asyncio.run(rm.create_graph(repo_dir))
 
 
 # ===========================================================================

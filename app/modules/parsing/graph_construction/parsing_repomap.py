@@ -7,6 +7,8 @@ import tempfile
 import warnings
 from collections import Counter, defaultdict, namedtuple
 from pathlib import Path
+import asyncio
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import networkx as nx
 from grep_ast import TreeContext, filename_to_lang
@@ -361,13 +363,8 @@ class RepoMap:
         def→ref matching in create_graph is compiler-accurate.
         """
         # Read file for text extraction
-        code = self.io.read_text(fname) or ""
-        file_lines = code.splitlines()
-
         for defn in doc_record.definitions:
-            node_text = ""
             end_line = defn.end_line if defn.end_line >= defn.line else defn.line
-            node_text = "\n".join(file_lines[defn.line : end_line + 1])
             yield Tag(
                 rel_fname=rel_fname,
                 fname=fname,
@@ -377,7 +374,7 @@ class RepoMap:
                 line=defn.line,
                 end_line=end_line,
                 type=defn.kind,
-                text=node_text,
+                text=defn.text,
             )
         for refn in doc_record.references:
             yield Tag(
@@ -389,7 +386,7 @@ class RepoMap:
                 line=refn.line,
                 end_line=refn.end_line if refn.end_line >= 0 else refn.line,
                 type=refn.kind,
-                text="",
+                text=refn.text,
             )
 
     def get_tags_raw(self, fname, rel_fname):
@@ -1254,8 +1251,9 @@ class RepoMap:
                     except OSError:
                         pass
 
-    def create_graph(self, repo_dir):
+    async def create_graph(self, repo_dir):
         G = nx.MultiDiGraph()
+        graph_nodes: set[str] = set()  # fast O(1) mirror of G.nodes
         defines = defaultdict(set)
         references = defaultdict(set)
         seen_relationships = set()
@@ -1309,80 +1307,73 @@ class RepoMap:
         # Attempt SCIP indexing before the main walk; _run_scip_indexing
         # no-ops quickly if the indexer is unavailable or the repo has no
         # matching files (the index will simply contain zero documents).
+        # Run Python, DML, and C/C++ indexing in parallel via asyncio.
+        tasks = []
         if (not _allowed_suffixes or ".py" in _allowed_suffixes):
-            self._run_scip_indexing(repo_dir, ".py")
+            tasks.append(asyncio.to_thread(self._run_scip_indexing, repo_dir, ".py"))
         if (not _allowed_suffixes or ".dml" in _allowed_suffixes):
-            self._run_scip_indexing(repo_dir, ".dml")
+            tasks.append(asyncio.to_thread(self._run_scip_indexing, repo_dir, ".dml"))
         if (not _allowed_suffixes or _allowed_suffixes & CPP_EXTENSIONS):
-            self._run_scip_indexing(repo_dir, ".cpp")
+            tasks.append(asyncio.to_thread(self._run_scip_indexing, repo_dir, ".cpp"))
+        if tasks:
+            await asyncio.gather(*tasks)
+
+        # ── Phase 1: Collect eligible file paths ───────────────────────────
+        # Walk the repo to gather all files that pass the filtering rules,
+        # then extract tags via ThreadPoolExecutor (I/O + parsing is the
+        # expensive part and benefits from parallelism).
+        # Graph construction (NetworkX is not thread-safe) stays sequential.
+        file_tasks: list[tuple[str, str, str]] = []  # (file_path, rel_path, file_ext)
 
         for root, dirs, files in os.walk(repo_dir):
-            # Get relative path from repo_dir to avoid skipping paths that contain .repos_local etc.
             try:
                 rel_path = Path(root).relative_to(repo_dir)
-                # Handle root directory (rel_path == '.') and convert to tuple
                 rel_parts = rel_path.parts if rel_path != Path(".") else ()
             except ValueError:
-                # If relative_to fails, skip this path (shouldn't happen in normal os.walk)
                 continue
 
-            # Skip .git directory (worktrees have .git as a file, not a directory)
+            # Skip .git directory (worktrees have .git as a file)
             skip_this_dir = False
             if ".git" in rel_parts:
-                # Find where .git appears in the relative path
                 for i, part in enumerate(rel_parts):
                     if part == ".git":
-                        # Check if this .git is a directory
                         git_path = Path(repo_dir) / Path(*rel_parts[: i + 1])
                         if git_path.is_dir():
-                            # Skip this .git directory
                             skip_this_dir = True
                             break
-                        # If it's a file, it's a worktree - continue processing
                         break
-
             if skip_this_dir:
                 continue
 
-            # Skip hidden directories except .github, .vscode, etc. that might contain code
-            # Only check relative path parts, not the base path
+            # Skip hidden directories except .github, .vscode
             if any(
                 part.startswith(".") and part not in [".github", ".vscode"]
                 for part in rel_parts
             ):
                 continue
 
-            # Filter by include_dirs whitelist (relative to repo_dir)
+            # Filter by include_dirs whitelist
             if _include_dirs is not None and rel_path != Path("."):
-                rel_path_str = str(rel_path)   # e.g. "srv-pm/code/cbb-punit-wb/punit-wb"
+                rel_path_str = str(rel_path)
                 rel_path_slash = rel_path_str + "/"
-                # True if this dir is at or inside one of the include dirs
                 is_inside_include = any(
                     rel_path_slash.startswith(inc) for inc in _include_dirs
                 )
-                # True if some include dir is deeper inside this dir (must descend)
                 has_include_below = any(
                     inc.startswith(rel_path_slash) for inc in _include_dirs
                 )
                 if not is_inside_include and not has_include_below:
-                    dirs[:] = []  # prune subdirs — nothing useful below
-                    continue      # skip files in this dir
+                    dirs[:] = []
+                    continue
                 if not is_inside_include:
-                    continue      # descend further but no files to process here
+                    continue
 
-            # Prune dirs in-place to skip ignored directories.
-            # IMPORTANT: when an _include_dirs whitelist is active, a directory
-            # that is on the path to a whitelisted entry (or is inside one) must
-            # never be pruned by the ignore-spec — even if .gitignore matches it
-            # (e.g. "*/linux64" or "*/bt").  We only apply the ignore filter to
-            # dirs that have no overlap with the include whitelist.
+            # Prune dirs via ignore-spec
             if _ignore_spec:
                 def _dir_needed_by_includes(d_rel_slash: str) -> bool:
-                    """Return True if this subdir must be kept to reach an include."""
                     if _include_dirs is None:
                         return False
                     for inc in _include_dirs:
-                        # d is inside an include dir, or an include dir descends into d
                         if inc.startswith(d_rel_slash) or d_rel_slash.startswith(inc):
                             return True
                     return False
@@ -1391,27 +1382,20 @@ class RepoMap:
                     d_rel = os.path.relpath(os.path.join(root, d), repo_dir)
                     d_rel_slash = d_rel + "/"
                     if _dir_needed_by_includes(d_rel_slash):
-                        return True   # whitelist overrides ignore
+                        return True
                     return not _ignore_spec.match_file(d_rel_slash)
 
                 dirs[:] = [d for d in dirs if _keep_dir(d)]
 
             for file in files:
-                # Skip files whose suffix is not in the allowed-language whitelist
                 if _allowed_suffixes:
-                    file_suffix = os.path.splitext(file)[1]  # e.g. ".py"
+                    file_suffix = os.path.splitext(file)[1]
                     if file_suffix not in _allowed_suffixes:
                         continue
 
                 file_path = os.path.join(root, file)
                 file_rel_path = os.path.relpath(file_path, repo_dir)
 
-                # Skip files matching ignore patterns.
-                # Exception: pathspec's gitwildmatch treats a directory pattern
-                # (e.g. "*/linux64") as matching ALL files inside that directory,
-                # so _ignore_spec.match_file(...) returns True even for files
-                # that are explicitly whitelisted in _include_dirs.  If a file
-                # sits under a whitelisted include dir, the ignore check is bypassed.
                 if _ignore_spec and _ignore_spec.match_file(file_rel_path):
                     file_rel_fwd = file_rel_path.replace(os.sep, "/")
                     if _include_dirs is None or not any(
@@ -1423,161 +1407,180 @@ class RepoMap:
                     continue
 
                 file_ext = os.path.splitext(file)[1]
-                if file_ext == ".py":
-                    using_scip = _SCIP_AVAILABLE and bool(self.python_docs)
-                elif file_ext == ".dml":
-                    using_scip = _SCIP_AVAILABLE and bool(self.dml_docs)
-                elif file_ext in CPP_EXTENSIONS:
-                    using_scip = _SCIP_AVAILABLE and bool(self.cpp_docs)
-                else:
-                    using_scip = False
-                tags = self.get_tags(file_path, file_rel_path)
-                if tags:
-                    logger.info(f"\nProcessing file: {file_rel_path}, {len(tags)} tags found")
+                file_tasks.append((file_path, file_rel_path, file_ext))
 
-                    # Add file node
-                    file_node_name = file_rel_path
-                    file_text = self.io.read_text(file_path) or ""
-                    if not G.has_node(file_node_name):
-                        logger.debug(f"Adding node (type=FILE): {file_node_name}")
-                        G.add_node(
-                            file_node_name,
-                            file=file_rel_path,
-                            type="FILE",
-                            text=file_text,
-                            line=0,
-                            end_line=0,
-                            name=file_node_name,
-                        )
+        # ── Phase 2: Extract tags + file text in parallel ─────────────────
+        # Each worker reads the file, runs tree-sitter/SCIP tag extraction,
+        # and returns the raw data.  Graph building (Phase 3) stays serial
+        # because NetworkX is not thread-safe.
 
+        _FileResult = tuple[str, str, str, list]  # (path, rel_path, text, tags)
+
+        def _extract_file_data(fp: str, rfp: str) -> _FileResult:
+            text = self.io.read_text(fp) or ""
+            tags = list(self.get_tags(fp, rfp))
+            return fp, rfp, text, tags
+
+        results: list[_FileResult] = []
+        if file_tasks:
+            max_workers = min(8, (os.cpu_count() or 4))
+            logger.info(
+                f"Processing {len(file_tasks)} files with {max_workers} threads"
+            )
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = {
+                    pool.submit(_extract_file_data, fp, rfp): (fp, rfp)
+                    for fp, rfp, _ in file_tasks
+                }
+                for future in as_completed(futures):
+                    try:
+                        results.append(future.result())
+                    except Exception:
+                        fp, rfp = futures[future]
+                        logger.exception(f"Failed to process file: {rfp}")
+        results.sort(key=lambda r: r[1])  # stable sort by rel_path for determinism
+
+        # ── Phase 3: Build graph from extracted data ──────────────────────
+        for file_path, file_rel_path, file_text, tags in results:
+            if not tags:
+                continue
+
+            file_ext = os.path.splitext(file_path)[1]
+            if file_ext == ".py":
+                using_scip = _SCIP_AVAILABLE and bool(self.python_docs)
+            elif file_ext == ".dml":
+                using_scip = _SCIP_AVAILABLE and bool(self.dml_docs)
+            elif file_ext in CPP_EXTENSIONS:
+                using_scip = _SCIP_AVAILABLE and bool(self.cpp_docs)
+            else:
+                using_scip = False
+
+            logger.info(f"\nProcessing file: {file_rel_path}, {len(tags)} tags found")
+
+            # Add file node — reuse file_text from extraction phase (no double read)
+            file_node_name = file_rel_path
+            if not G.has_node(file_node_name):
+                logger.debug(f"Adding node (type=FILE): {file_node_name}")
+                G.add_node(
+                    file_node_name,
+                    file=file_rel_path,
+                    type="FILE",
+                    text=file_text,
+                    line=0,
+                    end_line=0,
+                    name=file_node_name,
+                )
+                graph_nodes.add(file_node_name)
+
+            current_class = None
+            current_class_end_line = -1
+            class_node_name = None
+            current_method = None
+            current_method_end_line = -1
+
+            # Process all tags in file
+            for tag in tags:
+                if current_class and tag.line > current_class_end_line:
                     current_class = None
                     current_class_end_line = -1
-                    class_node_name = None
+
+                if current_method and tag.line > current_method_end_line:
                     current_method = None
                     current_method_end_line = -1
 
-                    # Process all tags in file
-                    for tag in tags:
-                        if current_class and tag.line > current_class_end_line:
-                            current_class = None
-                            current_class_end_line = -1
+                if tag.kind == "def":
+                    if tag.type == "class":
+                        node_type = "CLASS"
+                        current_class = tag.name
+                        current_class_end_line = tag.end_line
+                        current_method = None
+                    elif tag.type == "interface":
+                        node_type = "INTERFACE"
+                        current_class = tag.name
+                        current_class_end_line = tag.end_line
+                        current_method = None
+                    elif tag.type in ["method", "function"]:
+                        node_type = "FUNCTION"
+                        current_method = tag.name
+                        current_method_end_line = tag.end_line
+                    elif tag.type == "template":
+                        node_type = "TEMPLATE"
+                        current_class = tag.name
+                        current_class_end_line = tag.end_line
+                    elif tag.type in _SUPPORTED_DML_NODE_TYPES:
+                        node_type = tag.type.upper()
+                        current_class = None
+                        current_method = None
+                    else:
+                        continue
 
-                        if current_method and tag.line > current_method_end_line:
-                            current_method = None
-                            current_method_end_line = -1
+                    if using_scip:
+                        node_name = tag.name
+                    elif node_type in ["CLASS", "INTERFACE"]:
+                        node_name = f"{file_rel_path}:{tag.name}"
+                        class_node_name = node_name
+                    elif current_class:
+                        node_name = f"{file_rel_path}:{current_class}.{tag.name}"
+                    else:
+                        node_name = f"{file_rel_path}:{tag.name}"
 
-                        if tag.kind == "def":
-                            if tag.type == "class":
-                                node_type = "CLASS"
-                                current_class = tag.name
-                                current_class_end_line = tag.end_line
-                                current_method = None
-                            elif tag.type == "interface":
-                                node_type = "INTERFACE"
-                                current_class = tag.name
-                                current_class_end_line = tag.end_line
-                                current_method = None
-                            elif tag.type in ["method", "function"]:
-                                node_type = "FUNCTION"
-                                current_method = tag.name
-                                current_method_end_line = tag.end_line
-                            elif tag.type == "template":
-                                node_type = "TEMPLATE"
-                                current_class = tag.name
-                                current_class_end_line = tag.end_line
-                            elif tag.type in _SUPPORTED_DML_NODE_TYPES:
-                                node_type = tag.type.upper()
-                                current_class = None
-                                current_method = None
-                            else:
-                                continue
+                    node_text = tag.text
 
-                            # Create fully qualified node name
-                            # TODO: we don't handle nested classes or functions yet
-                            if using_scip:
-                                node_name = tag.name
-                            elif node_type in ["CLASS", "INTERFACE"]:
-                                 node_name = f"{file_rel_path}:{tag.name}"
-                                 class_node_name = node_name
-                            elif current_class:
-                                node_name = f"{file_rel_path}:{current_class}.{tag.name}"
-                            else:
-                                node_name = f"{file_rel_path}:{tag.name}"
+                    if not G.has_node(node_name):
+                        logger.debug(f"Adding node (type={node_type}: {node_name})")
+                        G.add_node(
+                            node_name,
+                            file=file_rel_path,
+                            line=tag.line,
+                            end_line=tag.end_line,
+                            type=node_type,
+                            name=tag.name,
+                            class_name=current_class,
+                            text=node_text,
+                        )
+                        graph_nodes.add(node_name)
 
-                            # Source text is pre-computed by get_tags_raw /
-                            # _scip_tags_for_python / _scip_tags_for_dml and stored in tag.text
-                            node_text = tag.text
-
-                            # Add node
-                            if not G.has_node(node_name):
-                                logger.debug(f"Adding node (type={node_type}: {node_name})")
-                                G.add_node(
-                                    node_name,
-                                    file=file_rel_path,
-                                    line=tag.line,
-                                    end_line=tag.end_line,
-                                    type=node_type,
-                                    name=tag.name,
-                                    class_name=current_class,
-                                    text=node_text,
-                                )
-
-                                # Add CONTAINS relationship from file
-                                rel_key = (file_node_name, node_name, "CONTAINS")
-                                if rel_key not in seen_relationships:
-                                    G.add_edge(
-                                        file_node_name,
-                                        node_name,
-                                        type="CONTAINS",
-                                        ident=tag.name,
-                                    )
-                                    seen_relationships.add(rel_key)
-
-                            # Record definition — use tag.name as the lookup key
-                            # (SCIP symbol for Python/DML, short name for tree-sitter)
-                            # so def→ref matching is compiler-accurate.
-                            defines[tag.name].add((node_name, file_node_name))
-
-                        elif tag.kind == "ref":
-                            # DML file-to-file IMPORTS: caller/callee are file paths, not
-                            # SCIP symbols, so they will never appear in `defines`.  Handle
-                            # them directly here instead of going through the reference loop.
-                            if using_scip and tag.type in ("imports", "import"):
-                                # Defer: callee file node may not exist yet in the graph.
-                                # Collect and emit after the full os.walk loop.
-                                # tag.name is the callee (imported file); key by source file.
-                                pending_imports[tag.source].append(
-                                    (tag.name, tag.line, tag.end_line)
-                                )
-                                # Do NOT add to references dict — nothing in defines matches a file path
-                                continue
-
-                            # Handle references
-                            if using_scip:
-                                # For SCIP tags, tag.name is the target/callee symbol.
-                                # Derive source from the enclosing SCIP definition symbol
-                                # tracked in current_method / current_class.
-                                source = tag.source
-                            elif current_class and current_method:
-                                source = f"{file_rel_path}:{current_class}.{current_method}"
-                            elif current_method:
-                                source = f"{file_rel_path}:{current_method}"
-                            elif current_class:
-                                source = f"{file_rel_path}:{current_class}"
-                            else:
-                                source = file_rel_path
-
-                            references[tag.name].add(
-                                (
-                                    source,
-                                    tag.type,
-                                    tag.line,
-                                    tag.end_line,
-                                    file_rel_path,
-                                    current_class,
-                                    current_method,
-                                )
+                        rel_key = (file_node_name, node_name, "CONTAINS")
+                        if rel_key not in seen_relationships:
+                            G.add_edge(
+                                file_node_name,
+                                node_name,
+                                type="CONTAINS",
+                                ident=tag.name,
                             )
+                            seen_relationships.add(rel_key)
+
+                    defines[tag.name].add((node_name, file_node_name))
+
+                elif tag.kind == "ref":
+                    if using_scip and tag.type in ("imports", "import"):
+                        pending_imports[tag.source].append(
+                            (tag.name, tag.line, tag.end_line)
+                        )
+                        continue
+
+                    if using_scip:
+                        source = tag.source
+                    elif current_class and current_method:
+                        source = f"{file_rel_path}:{current_class}.{current_method}"
+                    elif current_method:
+                        source = f"{file_rel_path}:{current_method}"
+                    elif current_class:
+                        source = f"{file_rel_path}:{current_class}"
+                    else:
+                        source = file_rel_path
+
+                    references[tag.name].add(
+                        (
+                            source,
+                            tag.type,
+                            tag.line,
+                            tag.end_line,
+                            file_rel_path,
+                            current_class,
+                            current_method,
+                        )
+                    )
 
         # ── Emit deferred DML file-to-file IMPORTS edges ────────────────────
         # All file nodes are now in the graph, so both src and tgt are resolvable.
@@ -1585,7 +1588,7 @@ class RepoMap:
 
         for src_f, targets in pending_imports.items():
             for tgt_f, ref_line, end_ref_line in targets:
-                if G.has_node(src_f) and G.has_node(tgt_f):
+                if src_f in graph_nodes and tgt_f in graph_nodes:
                     created = RepoMap.create_relationship(
                         G,
                         src_f,
@@ -1601,52 +1604,49 @@ class RepoMap:
                     logger.warning(
                         f"DML/Python IMPORTS edge skipped (node missing): "
                         f"{src_f} -> {tgt_f} "
-                        f"(src_exists={G.has_node(src_f)}, tgt_exists={G.has_node(tgt_f)})"
+                        f"(src_exists={src_f in graph_nodes}, tgt_exists={tgt_f in graph_nodes})"
                     )
+
+        # Pre-build edge pairs to avoid the O(defs × refs) nested loop.
+        # Structure: (source, target, mapped_rel_type, extra_data, src_file, target_file)
+        edge_queue: list[tuple[str, str, str, dict, str, str]] = []
+        potential_imports: set[tuple[str, str]] = set()
 
         for ident, refs in references.items():
             target_nodes = defines.get(ident, set())
+            if not target_nodes:
+                continue
 
             for source, rel_type, line, end_line, src_file, src_class, src_method in refs:
+                mapped_rel_type = _REL_KIND_TO_EDGE_TYPE.get(rel_type, "REFERENCES")
+                extra = {"ident": ident, "ref_line": line, "end_ref_line": end_line}
                 for target, target_file_node_name in target_nodes:
                     if source == target:
                         continue
+                    edge_queue.append((source, target, mapped_rel_type, extra, src_file, target_file_node_name))
+                    if mapped_rel_type == "REFERENCES" and target_file_node_name != src_file:
+                        potential_imports.add((src_file, target_file_node_name))
 
-                    if G.has_node(source) and G.has_node(target):
-                        mapped_rel_type = _REL_KIND_TO_EDGE_TYPE.get(rel_type, "REFERENCES")
-                        created = RepoMap.create_relationship(
-                            G,
-                            source,
-                            target,
-                            mapped_rel_type,
-                            seen_relationships,
-                            {
-                                "ident": ident,
-                                "ref_line": line,
-                                "end_ref_line": end_line,
-                            },
-                        )
-                        if created:
-                            logger.debug(f"Adding edge {mapped_rel_type}: {source} -> {target} (ident={ident})")
-                            rel_type_counts[mapped_rel_type] += 1
+        # Single pass over the pre-built edge queue — no more nested per-ident lookups.
+        for source, target, mapped_rel_type, extra, src_file, target_file_node_name in edge_queue:
+            if source not in graph_nodes or target not in graph_nodes:
+                continue
 
-                        # For cross-file REFERENCES, also emit a file-level IMPORTS edge
-                        # (src_file → target_file_node_name).
-                        if (
-                            mapped_rel_type == "REFERENCES"
-                            and target_file_node_name != src_file
-                            and G.has_node(src_file)
-                            and G.has_node(target_file_node_name)
-                        ):
-                            imp_created = RepoMap.create_relationship(
-                                G,
-                                src_file,
-                                target_file_node_name,
-                                "IMPORTS",
-                                seen_relationships,
-                            )
-                            if imp_created:
-                                rel_type_counts["IMPORTS"] += 1
+            created = RepoMap.create_relationship(
+                G, source, target, mapped_rel_type, seen_relationships, extra,
+            )
+            if created:
+                logger.debug(f"Adding edge {mapped_rel_type}: {source} -> {target} (ident={extra.get('ident')})")
+                rel_type_counts[mapped_rel_type] += 1
+
+        # Emit cross-file IMPORTS edges (deduplicated).
+        for src_file, target_file_node_name in potential_imports:
+            if src_file in graph_nodes and target_file_node_name in graph_nodes:
+                imp_created = RepoMap.create_relationship(
+                    G, src_file, target_file_node_name, "IMPORTS", seen_relationships,
+                )
+                if imp_created:
+                    rel_type_counts["IMPORTS"] += 1
 
         rel_type_summary = ", ".join(
             f"{rt}={cnt}" for rt, cnt in sorted(rel_type_counts.items())

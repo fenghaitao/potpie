@@ -1738,7 +1738,7 @@ class AnalyzeCapabilityTool:
             )
 
             # Step 1 — categorise keywords into domains
-            domains: Dict[str, List[str]] = await self._categorise_keywords(
+            domains: Dict[str, Set[str]] = await self._categorise_keywords(
                 device_name=device_name,
                 keywords=all_keywords,
             )
@@ -1908,7 +1908,7 @@ class AnalyzeCapabilityTool:
         self,
         device_name: str,
         keywords: List[str],
-    ) -> Dict[str, List[str]]:
+    ) -> Dict[str, Set[str]]:
         """Ask the LLM to group keywords into capability domain buckets.
 
         When the keyword list for a single categorisation call would exceed
@@ -1916,7 +1916,7 @@ class AnalyzeCapabilityTool:
         and split at token boundaries so that prefix-sharing keywords
         (e.g. all ``power-*`` or ``interrupt-*``) stay together in the same
         batch.  Each batch is categorised independently; the resulting domain
-        maps are merged by appending keyword lists for same-named domains.
+        maps are merged by updating keyword sets for same-named domains.
         """
         sorted_keywords = sorted(keywords)
 
@@ -1991,11 +1991,11 @@ class AnalyzeCapabilityTool:
                 # ints, numeric strings, or (for backward compatibility) the keyword
                 # text itself.  Out-of-range / unrecognised entries are skipped.
                 kw_by_text = {kw: kw for kw in indexed_kws}
-                result_map: Dict[str, List[str]] = {}
+                result_map: Dict[str, Set[str]] = {}
                 for domain, members in domains_raw.items():
                     if not isinstance(members, list):
                         continue
-                    resolved: List[str] = []
+                    resolved: Set[str] = set()
                     for m in members:
                         idx: Optional[int] = None
                         if isinstance(m, bool):
@@ -2005,10 +2005,10 @@ class AnalyzeCapabilityTool:
                         elif isinstance(m, str) and m.strip().lstrip("-").isdigit():
                             idx = int(m.strip())
                         elif isinstance(m, str) and m in kw_by_text:
-                            resolved.append(m)
+                            resolved.add(m)
                             continue
                         if idx is not None and 0 <= idx < len(indexed_kws):
-                            resolved.append(indexed_kws[idx])
+                            resolved.add(indexed_kws[idx])
                     if resolved:
                         result_map[str(domain)] = resolved
                 return result_map
@@ -2027,13 +2027,13 @@ class AnalyzeCapabilityTool:
         batch_results = await asyncio.gather(*[_run_batch(b) for b in batches])
 
         # Merge: same domain name → concatenate keyword lists
-        merged: Dict[str, List[str]] = {}
+        merged: Dict[str, Set[str]] = {}
         for batch_domains in batch_results:
             for domain, kws in batch_domains.items():
                 if domain in merged:
-                    merged[domain].extend(kws)
+                    merged[domain].update(kws)
                 else:
-                    merged[domain] = list(kws)
+                    merged[domain] = set(kws)
 
         if not merged:
             last_exc = last_batch_exc[-1] if last_batch_exc else None

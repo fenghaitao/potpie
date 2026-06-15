@@ -133,6 +133,11 @@ class InferenceService:
             elif auth_provider in ["anthropic", "openai"]:
                 self.parallel_requests = int(os.getenv("OPENAI_PARALLEL_REQUESTS", 20))
                 logger.info(f"Using {auth_provider} with parallel_requests={self.parallel_requests}")
+            elif auth_provider == "llm_gateway":
+                # Private / self-hosted LLM gateways typically have limited
+                # concurrency.  A single worker avoids 504 Gateway Timeouts.
+                self.parallel_requests = int(os.getenv("LLM_GATEWAY_PARALLEL_REQUESTS", 3))
+                logger.info(f"Using {auth_provider} with parallel_requests={self.parallel_requests}")
             else:
                 self.parallel_requests = 10
                 logger.info(f"Using {auth_provider} with parallel_requests={self.parallel_requests}")
@@ -694,6 +699,7 @@ class InferenceService:
             return max(8192, int(prompt_limit * 0.94))
         context_window = get_context_window(model) or 128000
         output_budget  = self._get_inference_effective_output_tokens()
+        print(f"******** Model {model_str} context_window={context_window} output_budget={output_budget}")
         return max(8192, context_window - output_budget)
 
     def _create_batches_from_nodes(

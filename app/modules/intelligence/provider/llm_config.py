@@ -515,6 +515,35 @@ MODEL_CONFIG_MAP = {
         "base_url": None,
         "api_version": None,
     },
+    # Private LLM Gateway models (OpenAI-compatible)
+    "llm_gateway/deepseek-v3.1-671b": {
+        "provider": "llm_gateway",
+        "auth_provider": "llm_gateway",
+        "context_window": 32000,
+        "default_params": {"temperature": 0.3},
+        "capabilities": {
+            "supports_pydantic": True,
+            "supports_streaming": True,
+            "supports_vision": False,
+            "supports_tool_parallelism": False,
+        },
+        "base_url": "http://gateway.aichina.intel.com/v1",
+        "api_version": None,
+    },
+    "llm_gateway/glm-4.7-fp8": {
+        "provider": "llm_gateway",
+        "auth_provider": "llm_gateway",
+        "context_window": 128000,
+        "default_params": {"temperature": 0.3},
+        "capabilities": {
+            "supports_pydantic": True,
+            "supports_streaming": True,
+            "supports_vision": False,
+            "supports_tool_parallelism": False,
+        },
+        "base_url": "http://gateway.aichina.intel.com/v1",
+        "api_version": None,
+    },
 }
 
 
@@ -617,6 +646,7 @@ def get_config_for_model(model_string: str) -> Dict[str, Any]:
         "ollama",
         "github_copilot",
         "copilot_cli",
+        "llm_gateway",
     }
     return {
         "provider": provider,
@@ -628,7 +658,7 @@ def get_config_for_model(model_string: str) -> Dict[str, Any]:
             "supports_vision": provider in {"openai", "anthropic"},
             "supports_tool_parallelism": provider in {"openai", "anthropic"},
         },
-        "base_url": None,
+        "base_url": env_base_url,
         "api_version": None,
         "auth_provider": provider,
     }

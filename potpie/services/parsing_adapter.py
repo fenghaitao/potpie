@@ -307,7 +307,7 @@ class LibraryParsingService:
                 self.db,
             )
 
-            code_graph_service.create_and_store_graph(
+            await code_graph_service.create_and_store_graph(
                 extracted_dir, project_id, self.user_id
             )
 

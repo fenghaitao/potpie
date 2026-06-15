@@ -1,5 +1,6 @@
 import os
 from typing import List, Dict, Any, Union, AsyncGenerator, Optional
+import openai
 from pydantic import BaseModel
 from pydantic_ai.models import Model
 from litellm import litellm, AsyncOpenAI, acompletion
@@ -1109,7 +1110,6 @@ class ProviderService:
 
         # Select the appropriate config
         config = self.chat_config if config_type == "chat" else self.inference_config
-
         # Build parameters
         params = self._build_llm_params(config)
 
@@ -1184,6 +1184,30 @@ class ProviderService:
                     )
                     result = await agent.run(user_prompt)
                 return result.output
+            elif config.provider == "llm_gateway":
+                # Handle LLM Gateway provider using instructor + AsyncOpenAI.
+                # Private gateways often sit behind nginx with shorter proxy
+                # timeouts than the OpenAI default (600 s).  A 60 s request
+                # timeout produces a fast-fail instead of hanging until nginx
+                # returns 504.  Override via LLM_GATEWAY_REQUEST_TIMEOUT.
+                _gw_timeout = float(os.environ.get("LLM_GATEWAY_REQUEST_TIMEOUT", "60.0"))
+                model_name = config.model.split("/")[-1] if "/" in config.model else config.model
+                client = instructor.from_openai(
+                    openai.AsyncOpenAI(
+                        base_url=params.get("base_url"),
+                        api_key=params.get("api_key"),
+                        timeout=_gw_timeout,
+                        max_retries=0,  # Let robust_llm_call handle retries
+                    ),
+                    mode=instructor.Mode.JSON,
+                )
+                response = await client.chat.completions.create(
+                    model=model_name,
+                    messages=messages,
+                    response_model=output_schema,
+                    temperature=params.get("temperature", 0.3),
+                    max_tokens=params.get("max_tokens"),
+                )
             else:
                 client = instructor.from_litellm(acompletion, mode=instructor.Mode.JSON)
                 response = await client.chat.completions.create(
