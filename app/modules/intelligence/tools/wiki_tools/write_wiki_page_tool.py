@@ -11,7 +11,9 @@ logger = setup_logger(__name__)
 
 # Root of the wiki — overridden by POTPIE_WIKI_OUTPUT_DIR env var when set
 # (used by the VS Code extension to write to a controlled workspace location)
-def _get_wiki_root() -> Path:
+def _get_wiki_root(output: Optional[str] = None) -> Path:
+    if output:
+        return Path(output)
     env_dir = os.environ.get("POTPIE_WIKI_OUTPUT_DIR")
     return Path(env_dir) if env_dir else Path(".repowiki/en/content")
 
@@ -55,27 +57,37 @@ class WriteWikiPageInput(BaseModel):
 
 
 def _write_wiki_page(
-    section: str,
     page_title: str,
     content: str,
+    section: Optional[str] = None,
     subsection: Optional[str] = None,
+    output: Optional[str] = None,
 ) -> str:
-    """Write a wiki page to <WIKI_ROOT>/<section>/[subsection/]<page_title>.md"""
+    """Write a wiki page to <WIKI_ROOT>/<section>/[subsection/]<page_title>.md
+
+    Args:
+        section:    Top-level section folder name.
+        page_title: Page filename without the .md extension.
+        content:    Full markdown content of the wiki page.
+        subsection: Optional sub-folder inside the section.
+        output:     Override wiki root directory.  If None or empty,
+                    falls back to POTPIE_WIKI_OUTPUT_DIR env var, then
+                    to the default ``.repowiki/en/content``.
+    """
     try:
-        wiki_root = _get_wiki_root()
-        if subsection:
-            page_dir = wiki_root / section / subsection
-        else:
+        wiki_root: Path = _get_wiki_root(output)
+        if section:
             page_dir = wiki_root / section
+            if subsection:
+                page_dir = page_dir / subsection
+        else:
+            page_dir = wiki_root
 
         page_dir.mkdir(parents=True, exist_ok=True)
         page_path = page_dir / f"{page_title}.md"
         page_path.write_text(content, encoding="utf-8")
 
         try:
-            # Compute a display-friendly relative path; this works even if wiki_root
-            # is outside the current working directory. Fall back to the full path
-            # if a relative path cannot be determined (e.g., cross-drive on Windows).
             relative_path_str = os.path.relpath(page_path)
         except Exception:
             relative_path_str = str(page_path)

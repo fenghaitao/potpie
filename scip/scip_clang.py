@@ -146,6 +146,73 @@ def symbol_to_kind(sym: str) -> str:
 # Regex to match the function hash pattern: name(hexhash).
 _FUNC_HASH_RE = re.compile(r'^(.+?)\([0-9a-f]+\)\.$')
 
+# Regex to strip backtick-quoted segments from a SCIP descriptor.
+_BACKTICK_RE = re.compile(r'`[^`]*`')
+
+
+def _namespace_parents(sym: str) -> List[str]:
+    """Extract namespace ancestors from a scip-clang SCIP symbol string.
+
+    Returns short_name versions of each namespace ancestor, innermost last.
+    Used to build CONTAINS relationships from namespace/module nodes
+    to classes and global variables defined within them.
+
+    Examples:
+        "cxx . . $ std/"                              -> []
+        "cxx . . $ std/detail/"                       -> ["std"]
+        "cxx . . $ std/detail/vector#"                -> ["std", "std.detail"]
+        "cxx . . $ std/myVar."                        -> ["std"]
+        "cxx . . $ `<file>/graph.h`/Graph#"           -> ["<file>/graph.h"]
+        "cxx . . $ Graph#Node#"                       -> []
+    """
+    descriptors = sym.rsplit(' ', 1)[-1]
+    if not descriptors:
+        return []
+
+    # File-level namespace: the `<file>/...`/ token itself is the module root.
+    if descriptors.startswith("`<file>/"):
+        # The file token is the outermost module; nothing encloses it.
+        return []
+
+    # Strip backtick-quoted segments so they don't confuse /-splitting.
+    clean = _BACKTICK_RE.sub('', descriptors)
+
+    # Split by '/' — namespace boundaries.  The last segment after the
+    # final '/' contains the class/function/variable leaf; everything
+    # before it is a namespace prefix.
+    if '/' not in clean:
+        return []
+
+    ns_parts = clean.split('/')
+    # Drop the leaf (last element); the remainder are namespace segments.
+    ns_parts = [p for p in ns_parts[:-1] if p]
+
+    if not ns_parts:
+        return []
+
+    # Build cumulative dotted prefixes: ["std", "std.detail", ...]
+    parents: List[str] = []
+    current: List[str] = []
+    for part in ns_parts:
+        current.append(part)
+        parents.append('.'.join(current))
+    return parents
+
+
+def _is_global_variable(sym: str) -> bool:
+    """Return True if *sym* is a namespace-/file-scope variable, not a class field.
+
+    In scip-clang descriptors, ``#`` separates class levels.  A variable
+    whose descriptor contains ``#`` is a class member; one without ``#``
+    is a global (or namespace-scoped) variable.
+    """
+    descriptors = sym.rsplit(' ', 1)[-1]
+    if not descriptors:
+        return False
+    # Ignore backtick-quoted segments (they may contain arbitrary chars).
+    clean = _BACKTICK_RE.sub('', descriptors)
+    return '#' not in clean
+
 
 def short_name(sym: str) -> str:
     """Extract a dotted complete_name from a scip-clang SCIP symbol string.
@@ -307,8 +374,15 @@ def build_document_records(index: scip_pb2.Index, debug: bool = False) -> Dict[s
     """Return a dict mapping relative_path -> DocumentRecord from a SCIP index.
 
     Processes the SCIP index produced by scip-clang, extracting definitions
-    (functions, classes, structs, namespaces) and references (calls, inheritance,
-    includes/imports) into DocumentRecord objects.
+    (functions, classes, global variables, namespaces) and references (calls,
+    inheritance, includes/imports) into DocumentRecord objects.
+
+    Relationships emitted:
+      * ``contains``  — class → nested class / method
+      * ``contains``  — namespace → class / global variable
+      * ``extends``   — class → base class
+      * ``function_call`` — enclosing function → called function
+      * ``imports``   — file → included file
     """
     records: Dict[str, DocumentRecord] = {}
     seen_symbols: Dict[str, Tuple[str, List[str], str]] = {}  # ident -> (kind, extends, file)
@@ -365,32 +439,59 @@ def build_document_records(index: scip_pb2.Index, debug: bool = False) -> Dict[s
                 end_line = _end_line_from_range(occ.range)
 
             if occ.symbol_roles & ROLE_DEFINITION:
-                if loc_type not in ("class", "function"):
+                # Determine the effective kind for this definition.
+                # Global variables are variables not nested inside a class.
+                if loc_type == "variable" and _is_global_variable(occ.symbol):
+                    effective_kind = "variable"
+                elif loc_type in ("class", "function", "namespace"):
+                    effective_kind = loc_type
+                else:
                     continue
+
                 loc = SymbolLocation(
                     symbol=ident,
                     line=start_line,
                     end_line=end_line,
-                    kind=loc_type,
+                    kind=effective_kind,
                     text="\n".join(codes[start_line:end_line + 1]) if start_line >=0 and end_line >= start_line else "",
                 )
                 record.definitions.append(loc)
                 last_def = loc
 
-                # Add CONTAINS relationship for nested symbols (method in class)
-                # If ident has a dot, the parent is everything before the last dot
+                # --- CONTAINS: class → nested class / method -----------------
+                # If ident has a dot and the immediate parent is a *class*
+                # (not a namespace), add a contains edge.
                 if "." in ident:
                     parent = ident.rsplit(".", 1)[0]
-                    if parent:
-                        record.references.append(
-                            Relationship(
-                                source=parent,
-                                target=ident,
-                                kind="contains",
-                                line=start_line,
-                                end_line=end_line,
+                    if parent and parent in seen_symbols:
+                        parent_kind = seen_symbols[parent][0]
+                        if parent_kind == "class":
+                            record.references.append(
+                                Relationship(
+                                    source=parent,
+                                    target=ident,
+                                    kind="contains",
+                                    line=start_line,
+                                    end_line=end_line,
+                                )
                             )
-                        )
+
+                # --- CONTAINS: namespace → class / global variable -----------
+                # For class and global-variable definitions, walk up the
+                # namespace hierarchy and emit a contains edge for every
+                # namespace ancestor that exists in seen_symbols.
+                if effective_kind in ("class", "variable"):
+                    for ns_ident in _namespace_parents(occ.symbol):
+                        if ns_ident in seen_symbols and seen_symbols[ns_ident][0] == "namespace":
+                            record.references.append(
+                                Relationship(
+                                    source=ns_ident,
+                                    target=ident,
+                                    kind="contains",
+                                    line=start_line,
+                                    end_line=end_line,
+                                )
+                            )
 
                 # Add EXTENDS relationships for inheritance
                 if ident in seen_symbols:

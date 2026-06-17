@@ -88,6 +88,7 @@ _TAG_TYPE_TO_NODE_TYPE = {
     "function": "FUNCTION",
     "class": "CLASS",
     "interface": "INTERFACE",
+    "namespace": "NAMESPACE",
 }
 
 _REL_KIND_TO_EDGE_TYPE = {
@@ -1510,6 +1511,11 @@ class RepoMap:
                     elif tag.type in _SUPPORTED_DML_NODE_TYPES:
                         node_type = tag.type.upper()
                         current_class = None
+                        current_method = None
+                    elif tag.type == "namespace":
+                        node_type = "NAMESPACE"
+                        current_class = tag.name
+                        current_class_end_line = tag.end_line
                         current_method = None
                     else:
                         continue

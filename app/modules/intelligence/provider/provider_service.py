@@ -1031,15 +1031,14 @@ class ProviderService:
                     )
                 else:
                     client = instructor.from_litellm(
-                        acompletion, mode=instructor.Mode.JSON
+                        acompletion, mode=instructor.Mode.TOOLS
                     )
                     response = await client.chat.completions.create(
                         model=params["model"],
                         messages=messages,
                         response_model=output_schema,
-                        strict=True,
                         temperature=params.get("temperature", 0.3),
-                        max_tokens=params.get("max_tokens"),
+                        max_tokens=params.get("max_tokens") or 16384,
                         **request_kwargs,
                     )
                 return response
@@ -1209,14 +1208,13 @@ class ProviderService:
                     max_tokens=params.get("max_tokens"),
                 )
             else:
-                client = instructor.from_litellm(acompletion, mode=instructor.Mode.JSON)
+                client = instructor.from_litellm(acompletion, mode=instructor.Mode.TOOLS)
                 response = await client.chat.completions.create(
                     model=params["model"],
                     messages=messages,
                     response_model=output_schema,
-                    strict=True,
                     temperature=params.get("temperature", 0.3),
-                    max_tokens=params.get("max_tokens"),
+                    max_tokens=params.get("max_tokens") or 16384,
                     max_retries=0,  # Let robust_llm_call handle retries with proper backoff
                     **request_kwargs,
                 )

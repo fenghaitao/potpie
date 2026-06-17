@@ -38,6 +38,7 @@ from .chat_agents.system_agents import (
     simics_device_wiki_agent,
     specgen,
     unit_test_agent,
+    wiki_generation_agent,
 )
 
 logger = setup_logger(__name__)
@@ -192,6 +193,19 @@ class AgentsService:
                     "hardware-software interaction workflows, and method call graphs."
                 ),
                 agent=simics_device_wiki_agent.SimicsDeviceWikiAgent(
+                    llm_provider, tools_provider, prompt_provider, sql_db=self.db
+                ),
+            ),
+            "wiki_generation_agent": AgentWithInfo(
+                id="wiki_generation_agent",
+                name="Wiki Generation Agent",
+                description=(
+                    "Generate a comprehensive repository wiki from the code knowledge graph. "
+                    "Produces 7 structured Markdown pages: Repository Overview, System Architecture, "
+                    "Key Features, Key Working Flows, Key Algorithms, Class Hierarchies, and "
+                    "Module Reference. Supports Python and C/C++ repositories."
+                ),
+                agent=wiki_generation_agent.WikiGenerationAgent(
                     llm_provider, tools_provider, prompt_provider, sql_db=self.db
                 ),
             ),
