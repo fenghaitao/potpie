@@ -1,6 +1,6 @@
 [submodule "potpie-ui"]
 	path = potpie-ui
-	url = https://github.com/intel-sandbox/potpie-ui
+	url = https://github.com/fenghaitao/potpie-ui
 	branch = main
 [submodule "singularity/singularity-compose"]
 	path = singularity/singularity-compose
@@ -13,4 +13,4 @@
 	branch = scip-backend
 [submodule "scip-python"]
 	path = scip-python
-	url = https://github.com/intel-sandbox/scip-python.git
+	url = https://github.com/fenghaitao/scip-python.git
