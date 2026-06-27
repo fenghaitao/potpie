@@ -98,7 +98,7 @@ potpie-mcp = "potpie_mcp:cli"
 
 [tool.uv.sources]
 tree-sitter-dml = { git = "https://github.com/wangli-ustc/tree-sitter-dml.git"}
-ports-allocator = { git = "https://github.com/intel-sandbox/ports-allocator.git" }
+ports-allocator = { git = "https://github.com/fenghaitao/ports-allocator.git" }
 
 [tool.uv]
 package = true
